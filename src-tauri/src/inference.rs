@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use image::RgbImage;
 use ort::ep::{ExecutionProviderDispatch, CPU};
@@ -110,6 +111,228 @@ static GPU_FAILED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 /// What the most recent cutout ran on, for the Settings status line.
 static LAST_BACKEND: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Why the GPU could not be used the last time it was tried, so Settings can
+/// show the reason instead of Cutout quietly running on the CPU.
+static LAST_GPU_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_gpu_error(message: String) {
+    if let Ok(mut last) = LAST_GPU_ERROR.lock() {
+        *last = Some(message);
+    }
+}
+
+fn clear_gpu_error() {
+    if let Ok(mut last) = LAST_GPU_ERROR.lock() {
+        *last = None;
+    }
+}
+
+// ---------- Low-memory mode ----------
+
+/// Low-memory mode (Settings): automatic (on when this PC has little RAM),
+/// always on, or always off.
+const LOWMEM_AUTO: u8 = 0;
+const LOWMEM_ON: u8 = 1;
+const LOWMEM_OFF: u8 = 2;
+static LOWMEM_MODE: AtomicU8 = AtomicU8::new(LOWMEM_AUTO);
+
+/// Processing resolution (Settings): automatic (reduced in low-memory mode),
+/// always the model's own size, or always reduced.
+const RES_AUTO: u8 = 0;
+const RES_FULL: u8 = 1;
+const RES_REDUCED: u8 = 2;
+static RES_MODE: AtomicU8 = AtomicU8::new(RES_AUTO);
+
+/// Auto switches low-memory mode on below this much RAM. An 8 GB PC reports
+/// about 7.5 to 7.9 GB, a 12 GB one about 11.5 GB.
+const LOW_RAM_MB: u64 = 10_000;
+
+/// "Reduced" runs the AI at this share of the model's own input size.
+const REDUCED_PERCENT: u32 = 75;
+
+/// A loaded model is freed after this many seconds without use (normally,
+/// and in low-memory mode).
+const IDLE_UNLOAD_NORMAL_SECS: u64 = 300;
+const IDLE_UNLOAD_LOWMEM_SECS: u64 = 60;
+
+static TOTAL_RAM_MB: OnceLock<Option<u64>> = OnceLock::new();
+
+/// Model files that did not accept the reduced size (a model exported with a
+/// fixed input size). They run at their own size until the setting changes.
+static NATIVE_ONLY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+/// When a model was last used, for unloading it after a pause.
+static LAST_USED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn native_only_set() -> &'static Mutex<HashSet<PathBuf>> {
+    NATIVE_ONLY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Total RAM of this computer in MB, read once.
+pub fn total_ram_mb() -> Option<u64> {
+    *TOTAL_RAM_MB.get_or_init(crate::memstat::total_physical_memory_mb)
+}
+
+/// Whether low-memory mode is in effect right now.
+pub fn low_memory_active() -> bool {
+    match LOWMEM_MODE.load(Ordering::SeqCst) {
+        LOWMEM_ON => true,
+        LOWMEM_OFF => false,
+        _ => total_ram_mb().map(|mb| mb < LOW_RAM_MB).unwrap_or(false),
+    }
+}
+
+/// The share of a model's input size that the AI runs at, in percent.
+fn resolution_percent() -> u32 {
+    match RES_MODE.load(Ordering::SeqCst) {
+        RES_FULL => 100,
+        RES_REDUCED => REDUCED_PERCENT,
+        _ => {
+            if low_memory_active() {
+                REDUCED_PERCENT
+            } else {
+                100
+            }
+        }
+    }
+}
+
+/// The square size an image is resized to before the AI sees it. It is the
+/// model's own size, or a smaller one (a multiple of 32) when low-memory mode
+/// or the Reduced setting asks for it. Small models (U2Netp, 320) always run
+/// at their own size, since shrinking them only costs quality.
+pub fn effective_input_size(spec: &ModelSpec) -> u32 {
+    let percent = resolution_percent();
+    let native_only = native_only_set()
+        .lock()
+        .map(|set| set.contains(&spec.path))
+        .unwrap_or(false);
+    if percent >= 100 || spec.input_size < 512 || native_only {
+        return spec.input_size;
+    }
+    let scaled = spec.input_size * percent / 100;
+    (scaled / 32 * 32).max(256)
+}
+
+/// Remembers that a model refused the reduced size, so it is not tried again.
+pub fn mark_native_only(model_path: &Path) {
+    if let Ok(mut set) = native_only_set().lock() {
+        set.insert(model_path.to_path_buf());
+    }
+}
+
+/// Sets low-memory mode ("auto", "on" or "off") and the processing resolution
+/// ("auto", "full" or "reduced"). Loaded models are dropped when low-memory
+/// mode flips, because it changes how they are built.
+pub fn set_memory_options(lowmem: &str, resolution: &str) {
+    let low = match lowmem {
+        "on" => LOWMEM_ON,
+        "off" => LOWMEM_OFF,
+        _ => LOWMEM_AUTO,
+    };
+    let res = match resolution {
+        "full" => RES_FULL,
+        "reduced" => RES_REDUCED,
+        _ => RES_AUTO,
+    };
+
+    let was_low = low_memory_active();
+    let low_changed = LOWMEM_MODE.swap(low, Ordering::SeqCst) != low;
+    let res_changed = RES_MODE.swap(res, Ordering::SeqCst) != res;
+    if !low_changed && !res_changed {
+        return;
+    }
+
+    if low_memory_active() != was_low {
+        unload_all();
+    }
+    if let Ok(mut set) = native_only_set().lock() {
+        set.clear();
+    }
+}
+
+/// What the Settings screen shows about memory use.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStatus {
+    /// Total RAM of this computer in MB, when it could be read.
+    pub total_mb: Option<u64>,
+    /// Whether low-memory mode is in effect now.
+    pub low_memory: bool,
+    /// "auto", "on" or "off".
+    pub mode: &'static str,
+    /// "auto", "full" or "reduced".
+    pub resolution_mode: &'static str,
+    /// The share of the model's input size that the AI runs at, in percent.
+    pub resolution_percent: u32,
+}
+
+pub fn memory_status() -> MemoryStatus {
+    MemoryStatus {
+        total_mb: total_ram_mb(),
+        low_memory: low_memory_active(),
+        mode: match LOWMEM_MODE.load(Ordering::SeqCst) {
+            LOWMEM_ON => "on",
+            LOWMEM_OFF => "off",
+            _ => "auto",
+        },
+        resolution_mode: match RES_MODE.load(Ordering::SeqCst) {
+            RES_FULL => "full",
+            RES_REDUCED => "reduced",
+            _ => "auto",
+        },
+        resolution_percent: resolution_percent(),
+    }
+}
+
+fn touch() {
+    if let Ok(mut last) = LAST_USED.lock() {
+        *last = Some(Instant::now());
+    }
+}
+
+/// Drops every loaded model, which frees the memory they use.
+pub fn unload_all() {
+    if let Some(sessions) = SESSIONS.get() {
+        if let Ok(mut sessions) = sessions.lock() {
+            sessions.clear();
+        }
+    }
+}
+
+/// Called every few seconds by a background thread: frees the loaded model
+/// once it has not been used for a while (sooner in low-memory mode). A model
+/// that is running right now is never touched.
+pub fn unload_if_idle() {
+    let Some(last) = LAST_USED.lock().ok().and_then(|last| *last) else {
+        return;
+    };
+    let idle_after = Duration::from_secs(if low_memory_active() {
+        IDLE_UNLOAD_LOWMEM_SECS
+    } else {
+        IDLE_UNLOAD_NORMAL_SECS
+    });
+    if last.elapsed() < idle_after {
+        return;
+    }
+    let Some(sessions) = SESSIONS.get() else {
+        return;
+    };
+    // try_lock: a running model holds this lock, and then it is not idle.
+    if let Ok(mut sessions) = sessions.try_lock() {
+        if !sessions.is_empty() {
+            sessions.clear();
+            crate::memstat::log_line("[memory] unloaded the idle model to free memory");
+            crate::memstat::log_memory("after unloading the idle model");
+        }
+    }
+}
+
+/// What the most recent cutout ran on: "CPU" or the GPU technology.
+pub fn last_backend() -> Option<&'static str> {
+    LAST_BACKEND.lock().ok().and_then(|last| *last)
+}
 
 fn load_err<E: std::fmt::Display>(e: E) -> AppError {
     AppError::ModelLoadFailed(e.to_string())
@@ -257,6 +480,7 @@ pub fn set_gpu_mode(mode: &str) {
     if let Ok(mut last) = LAST_BACKEND.lock() {
         *last = None;
     }
+    clear_gpu_error();
 }
 
 /// What the Settings screen shows about GPU acceleration.
@@ -278,6 +502,8 @@ pub struct GpuStatus {
     pub adapters: Vec<crate::gpu_detect::GpuAdapter>,
     /// What the most recent cutout ran on ("CPU" or the GPU technology).
     pub last_backend: Option<&'static str>,
+    /// Why the GPU could not be used the last time it was tried, if it failed.
+    pub last_error: Option<String>,
 }
 
 pub fn gpu_status() -> GpuStatus {
@@ -294,6 +520,7 @@ pub fn gpu_status() -> GpuStatus {
         card: plan.card,
         adapters: crate::gpu_detect::adapters().to_vec(),
         last_backend: LAST_BACKEND.lock().ok().and_then(|last| *last),
+        last_error: LAST_GPU_ERROR.lock().ok().and_then(|last| last.clone()),
     }
 }
 
@@ -345,6 +572,10 @@ fn try_build_session(
             .map_err(load_err)?
             .with_parallel_execution(false)
             .map_err(load_err)?;
+    } else if low_memory_active() {
+        // Low-memory mode: don't let ONNX Runtime plan and reserve memory
+        // ahead of time based on the first run.
+        builder = builder.with_memory_pattern(false).map_err(load_err)?;
     }
 
     builder.commit_from_file(model_path).map_err(load_err)
@@ -352,9 +583,9 @@ fn try_build_session(
 
 /// Builds the session for a model: on the GPU when the GPU plan says so and
 /// it works, otherwise on the CPU. A GPU that fails to start is never fatal.
-fn create_session(model_path: &Path) -> Result<(Session, &'static str), AppError> {
+fn create_session(model_path: &Path, allow_gpu: bool) -> Result<(Session, &'static str), AppError> {
     let plan = gpu_plan();
-    if plan.use_gpu && !gpu_has_failed(model_path) {
+    if allow_gpu && plan.use_gpu && !gpu_has_failed(model_path) {
         if let (Some(provider), Some(technology)) = (gpu_provider(plan.device_index), gpu_technology()) {
             let card = plan.card.as_deref().unwrap_or("the default graphics");
             match try_build_session(model_path, Some(provider)) {
@@ -363,6 +594,7 @@ fn create_session(model_path: &Path) -> Result<(Session, &'static str), AppError
                         "[gpu] {} runs on {technology} ({card})",
                         model_path.display()
                     ));
+                    clear_gpu_error();
                     return Ok((session, technology));
                 }
                 Err(e) => {
@@ -370,6 +602,7 @@ fn create_session(model_path: &Path) -> Result<(Session, &'static str), AppError
                         "[gpu] {technology} could not start for {}, using the CPU instead: {e}",
                         model_path.display()
                     ));
+                    set_gpu_error(format!("{technology} could not start: {e}"));
                     mark_gpu_failed(model_path);
                 }
             }
@@ -384,6 +617,16 @@ fn with_session<T>(
     model_path: &Path,
     f: impl FnOnce(&mut Session) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
+    with_session_opts(model_path, true, f)
+}
+
+/// Like `with_session`, with a choice of whether the GPU may be used. The
+/// object eraser always runs on the CPU (allow_gpu = false).
+fn with_session_opts<T>(
+    model_path: &Path,
+    allow_gpu: bool,
+    f: impl FnOnce(&mut Session) -> Result<T, AppError>,
+) -> Result<T, AppError> {
     let sessions = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut sessions = sessions
         .lock()
@@ -394,7 +637,11 @@ fn with_session<T>(
             return Err(AppError::ModelMissing(model_path.display().to_string()));
         }
 
-        let (session, backend) = create_session(model_path)?;
+        // Only one model stays in memory: the others are dropped before the
+        // new one loads, so two big models are never resident together.
+        sessions.clear();
+
+        let (session, backend) = create_session(model_path, allow_gpu)?;
         sessions.insert(model_path.to_path_buf(), LoadedSession { session, backend });
     }
 
@@ -402,11 +649,15 @@ fn with_session<T>(
         .get_mut(model_path)
         .expect("session present: inserted above or already existed");
 
-    if let Ok(mut last) = LAST_BACKEND.lock() {
-        *last = Some(loaded.backend);
+    if allow_gpu {
+        if let Ok(mut last) = LAST_BACKEND.lock() {
+            *last = Some(loaded.backend);
+        }
     }
-
-    f(&mut loaded.session)
+    touch();
+    let result = f(&mut loaded.session);
+    touch();
+    result
 }
 
 /// How many threads ONNX Runtime may use. Leaves at least one logical thread
@@ -517,6 +768,7 @@ pub fn run_inference(spec: &ModelSpec, resized_input: &RgbImage) -> Result<Vec<f
             crate::memstat::log_line(&format!(
                 "[gpu] the run failed on the GPU, retrying on the CPU: {error}"
             ));
+            set_gpu_error(format!("the run failed on the GPU: {error}"));
             mark_gpu_failed(&spec.path);
             forget_model(&spec.path);
             run_on_session(spec, resized_input)
@@ -596,4 +848,60 @@ fn run_on_session(spec: &ModelSpec, resized_input: &RgbImage) -> Result<Vec<f32>
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// Runs the object-eraser (inpainting) model: a picture and a mask in, the
+/// picture with the masked part filled in out (3 x size x size values).
+/// Always runs on the CPU: the GPU providers can't be relied on for this
+/// model's operators, and a few seconds on the CPU is fine here.
+pub fn run_inpaint(
+    model_path: &Path,
+    image_chw: Vec<f32>,
+    mask: Vec<f32>,
+    size: usize,
+) -> Result<Vec<f32>, AppError> {
+    with_session_opts(model_path, false, |session| {
+        let image_tensor = Tensor::from_array(([1usize, 3, size, size], image_chw))
+            .map_err(|e| AppError::InferenceFailed(format!("failed to build the image tensor: {e}")))?;
+        let mask_tensor = Tensor::from_array(([1usize, 1, size, size], mask))
+            .map_err(|e| AppError::InferenceFailed(format!("failed to build the mask tensor: {e}")))?;
+
+        let names: Vec<String> = session
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect();
+        if names.len() < 2 {
+            return Err(AppError::InferenceFailed(
+                "the eraser model should take an image and a mask".into(),
+            ));
+        }
+        // The input called "mask" is the mask; the other one is the picture.
+        let mask_index = names
+            .iter()
+            .position(|n| n.to_lowercase().contains("mask"))
+            .unwrap_or(1);
+        let image_index = if mask_index == 0 { 1 } else { 0 };
+        let image_name = names[image_index].clone();
+        let mask_name = names[mask_index].clone();
+
+        let output_name: String = session
+            .outputs()
+            .first()
+            .map(|o| o.name().to_string())
+            .ok_or_else(|| AppError::InferenceFailed("model has no declared outputs".into()))?;
+
+        let outputs = session
+            .run(ort::inputs![image_name => image_tensor, mask_name => mask_tensor])
+            .map_err(|e| AppError::InferenceFailed(format!("the eraser run failed: {e}")))?;
+
+        let output = outputs
+            .get(output_name.as_str())
+            .ok_or_else(|| AppError::InferenceFailed("output tensor missing from result".into()))?;
+        let (_shape, data) = output
+            .try_extract_tensor::<f32>()
+            .map_err(|e| AppError::InferenceFailed(format!("failed to read the eraser output: {e}")))?;
+
+        Ok(data.to_vec())
+    })
 }

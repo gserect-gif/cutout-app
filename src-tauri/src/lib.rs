@@ -1,9 +1,11 @@
 mod cpucheck;
+mod eraser;
 mod image_ops;
 mod gpu_detect;
 mod inference;
 mod memstat;
 mod models_dl;
+mod priority;
 mod themes;
 
 use std::path::PathBuf;
@@ -76,6 +78,8 @@ struct RemoveBackgroundResult {
     width: u32,
     height: u32,
     elapsed_ms: u64,
+    /// What the cutout ran on: "CPU" or the GPU technology (for example "DirectML").
+    backend: Option<String>,
 }
 
 /// One entry in a batch job's outcome: either a successful result or a
@@ -356,6 +360,140 @@ fn gpu_status() -> inference::GpuStatus {
     inference::gpu_status()
 }
 
+/// Sets low-memory mode ("auto", "on" or "off") and the processing resolution
+/// ("auto", "full" or "reduced"). It applies from the next cutout.
+#[tauri::command]
+async fn set_memory_options(lowmem: String, resolution: String) {
+    inference::set_memory_options(&lowmem, &resolution);
+}
+
+/// What the Settings screen shows about memory use.
+#[tauri::command]
+fn memory_status() -> inference::MemoryStatus {
+    inference::memory_status()
+}
+
+/// Where the object-eraser model is: in the installer's resource folder, or
+/// downloaded (see models_dl.rs), or, while developing, in `../models/`.
+fn resolve_eraser_path(app: &tauri::AppHandle) -> PathBuf {
+    let filename = eraser::ERASER_FILE;
+
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("models").join(filename);
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+
+    if let Some(downloaded) = models_dl::downloaded_file(app, filename) {
+        return downloaded;
+    }
+
+    PathBuf::from("../models").join(filename)
+}
+
+/// Photos written by the object eraser for the image being edited. Each erase
+/// writes a new file (so Undo can go back to the one before); they are all
+/// deleted when a new image is opened.
+static ERASED_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Removes what the user painted over from a photo and fills the gap, with
+/// the object-eraser model. The photo passed in is never changed: the result
+/// is a new PNG file, whose path is returned.
+#[tauri::command]
+async fn erase_objects(
+    app: tauri::AppHandle,
+    path: String,
+    strokes: Vec<eraser::EraseStroke>,
+) -> Result<String, AppError> {
+    if strokes.is_empty() {
+        return Err(AppError::Io("Paint over the object you want to remove first.".into()));
+    }
+    let model_path = resolve_eraser_path(&app);
+    if !model_path.exists() {
+        return Err(AppError::Io(
+            "The object eraser model isn't installed yet. Open Settings > Models and download it."
+                .into(),
+        ));
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _priority = priority::lower_while_running();
+        memstat::log_memory("erase: start");
+        let start = Instant::now();
+
+        let loaded = image_ops::load_image(&path)?;
+        let photo = eraser::erase(&model_path, &loaded.image, &strokes)?;
+        drop(loaded);
+
+        let dir = results_dir(&app)?.join("erased");
+        std::fs::create_dir_all(&dir).map_err(|e| AppError::Io(e.to_string()))?;
+        let n = RESULT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let new_path = dir.join(format!("erased-{}-{n}.png", std::process::id()));
+
+        DynamicImage::ImageRgb8(photo)
+            .save_with_format(&new_path, image::ImageFormat::Png)
+            .map_err(|e| AppError::EncodeFailed(e.to_string()))?;
+
+        if let Ok(mut files) = ERASED_FILES.lock() {
+            files.push(new_path.clone());
+        }
+
+        memstat::log_line(&format!("[perf] erase took {:?}", start.elapsed()));
+        memstat::log_memory("erase: end");
+
+        // Low-memory mode: free the eraser model right away.
+        if inference::low_memory_active() {
+            inference::unload_all();
+        }
+
+        Ok(new_path.display().to_string())
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("erase task panicked: {e}")))?
+}
+
+/// Deletes every photo written by the object eraser.
+#[tauri::command]
+fn clear_erased() {
+    if let Ok(mut files) = ERASED_FILES.lock() {
+        for file in files.drain(..) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Saves a photo (for example one made by the object eraser) to a file the
+/// user chose. PNG or JPG, by the file's extension: the photo is saved as it
+/// is, with no background removal or effects.
+#[tauri::command]
+async fn save_photo(path: String, destination: String) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = image::open(&path).map_err(|e| AppError::DecodeFailed(format!("photo: {e}")))?;
+        let dest = PathBuf::from(&destination);
+        let is_jpeg = dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+            .unwrap_or(false);
+
+        if is_jpeg {
+            let file = std::fs::File::create(&dest).map_err(|e| AppError::Io(e.to_string()))?;
+            let mut writer = std::io::BufWriter::new(file);
+            DynamicImage::ImageRgb8(photo.to_rgb8())
+                .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 95))
+                .map_err(|e| AppError::EncodeFailed(e.to_string()))?;
+        } else {
+            photo
+                .save_with_format(&dest, image::ImageFormat::Png)
+                .map_err(|e| AppError::EncodeFailed(e.to_string()))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("save task panicked: {e}")))?
+}
+
 /// The result of asking GitHub for the newest release.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -540,6 +678,9 @@ fn run_removal_pipeline(
     }
 
     let start = Instant::now();
+    // Runs below normal priority, so the rest of the PC stays responsive on a
+    // weak or busy computer. Goes back to normal when this function ends.
+    let _priority = priority::lower_while_running();
     memstat::log_memory("run_removal_pipeline: start");
 
     let t0 = Instant::now();
@@ -554,14 +695,38 @@ fn run_removal_pipeline(
     eprintln!("[perf] get source image (cache hit or decode): {:?}", t0.elapsed());
     memstat::log_memory("run_removal_pipeline: after get source image");
 
-    let input_size = spec.input_size;
+    // The size the AI runs at: the model's own, or a smaller one when
+    // low-memory mode or the Reduced setting asks for it.
+    let mut input_size = inference::effective_input_size(spec);
 
     let t1 = Instant::now();
     let model_input = image_ops::prepare_model_input(&image, input_size);
     eprintln!("[perf] resize to model input: {:?}", t1.elapsed());
 
     let t2 = Instant::now();
-    let raw_mask = inference::run_inference(spec, &model_input)?;
+    let raw_mask = if input_size == spec.input_size {
+        inference::run_inference(spec, &model_input)?
+    } else {
+        let mut reduced = spec.clone();
+        reduced.input_size = input_size;
+        match inference::run_inference(&reduced, &model_input) {
+            Ok(mask) => mask,
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(e) => {
+                // The model didn't accept the smaller size (for example it was
+                // exported with a fixed input size). Remember that, and run it
+                // at its own size instead.
+                memstat::log_line(&format!(
+                    "[memory] {} could not run at {input_size}x{input_size} ({e}); using its own size {}",
+                    spec.label, spec.input_size
+                ));
+                inference::mark_native_only(&spec.path);
+                input_size = spec.input_size;
+                let full_input = image_ops::prepare_model_input(&image, input_size);
+                inference::run_inference(spec, &full_input)?
+            }
+        }
+    };
     eprintln!(
         "[perf] ONNX inference (incl. first-call model load if not yet cached): {:?}",
         t2.elapsed()
@@ -603,10 +768,13 @@ fn run_removal_pipeline(
 
     eprintln!("[perf] TOTAL: {:?}", start.elapsed());
     memstat::log_line(&format!(
-        "[perf] SUMMARY model={} image={}x{} total={:?}",
+        "[perf] SUMMARY model={} image={}x{} run={}x{} backend={} total={:?}",
         spec.label,
         width,
         height,
+        input_size,
+        input_size,
+        inference::last_backend().unwrap_or("CPU"),
         start.elapsed()
     ));
     eprintln!(
@@ -697,6 +865,7 @@ async fn remove_background(
             width,
             height,
             elapsed_ms,
+            backend: inference::last_backend().map(|b| b.to_string()),
         })
     })
     .await
@@ -880,10 +1049,17 @@ async fn remove_background_batch(
     app: tauri::AppHandle,
     paths: Vec<String>,
     model: Option<String>,
+    cache: tauri::State<'_, ImageCache>,
 ) -> Result<Vec<BatchItemResult>, AppError> {
     let spec = resolve_model_spec(&app, model.as_deref())?;
 
     clear_cancel_flag();
+
+    // A batch decodes every image on its own, so the decoded photo kept for
+    // single-image mode is not needed here: free it.
+    if let Ok(mut cached) = cache.0.lock() {
+        *cached = None;
+    }
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut results = Vec::with_capacity(paths.len());
@@ -927,6 +1103,13 @@ async fn remove_background_batch(
             }
 
             results.push(item);
+        }
+
+        // Low-memory mode: the batch is over, so free the model right away
+        // instead of waiting for it to sit idle.
+        if inference::low_memory_active() {
+            inference::unload_all();
+            memstat::log_memory("batch finished, model unloaded");
         }
 
         Ok(results)
@@ -1152,6 +1335,41 @@ fn clear_touchups() {
     }
 }
 
+/// Stops one touch-up file from being deleted by `clear_touchups`. Used when a
+/// touched-up batch result is kept as that image's result.
+#[tauri::command]
+fn keep_touchup(path: String) {
+    if let Ok(mut files) = TOUCHUP_FILES.lock() {
+        let keep = PathBuf::from(path);
+        files.retain(|file| file != &keep);
+    }
+}
+
+/// Makes a small preview of a finished cutout (a PNG with transparency, up to
+/// `size` pixels on the long edge) for the batch contact sheet. Returns the
+/// preview's file path.
+#[tauri::command]
+fn generate_result_thumbnail(
+    app: tauri::AppHandle,
+    path: String,
+    size: u32,
+) -> Result<String, AppError> {
+    let size = size.clamp(64, 512);
+    let thumb = image::open(&path)
+        .map_err(|e| AppError::DecodeFailed(format!("result image: {e}")))?
+        .thumbnail(size, size)
+        .to_rgba8();
+
+    let dir = thumbs_dir(&app)?;
+    let n = RESULT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let thumb_path = dir.join(format!("sheet-{}-{n}.png", std::process::id()));
+    DynamicImage::ImageRgba8(thumb)
+        .save_with_format(&thumb_path, image::ImageFormat::Png)
+        .map_err(|e| AppError::EncodeFailed(e.to_string()))?;
+
+    Ok(thumb_path.display().to_string())
+}
+
 /// Renders the cutout exactly as it would be exported (with the chosen
 /// background, edges, size and shadow) as a PNG and returns the raw bytes,
 /// for the Copy button. Sent back as raw bytes rather than a JSON number
@@ -1314,6 +1532,32 @@ struct BatchExportItem {
     result_path: String,
 }
 
+/// Builds an exported file's name (without its extension) from the user's
+/// pattern: `{name}` is the original file name and `{n}` the number of the
+/// image in the batch. Characters Windows doesn't allow are dropped.
+fn expand_filename_template(template: &str, name: &str, n: usize, total: usize) -> String {
+    let template = if template.trim().is_empty() {
+        "{name}-cutout"
+    } else {
+        template.trim()
+    };
+    let width = total.to_string().len().max(2);
+    let number = format!("{n:0width$}");
+    let text = template.replace("{name}", name).replace("{n}", &number);
+    let clean: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    let clean = clean.trim().trim_end_matches(|c: char| c == '.' || c == ' ');
+    if clean.is_empty() {
+        format!("{name}-cutout")
+    } else {
+        clean.to_string()
+    }
+}
+
 /// Copies every successful batch result into `destination_dir`, naming each
 /// file after its original source image (e.g. `photo.jpg` ->
 /// `photo-cutout.png`) so exported files stay recognizable without the
@@ -1328,11 +1572,13 @@ async fn export_batch(
     background: Option<String>,
     background_image: Option<String>,
     effects: Option<image_ops::Effects>,
+    filename_template: Option<String>,
 ) -> Result<Vec<String>, AppError> {
     let format = image_ops::ExportFormat::from_key(format.as_deref());
     let color = background.as_deref().and_then(image_ops::parse_hex_color);
     let fx = effects.unwrap_or_default();
     let ext = format.extension();
+    let template = filename_template.unwrap_or_default();
 
     tauri::async_runtime::spawn_blocking(move || {
         let dest_dir = PathBuf::from(&destination_dir);
@@ -1342,18 +1588,20 @@ async fn export_batch(
         let backdrop = load_backdrop_image(background_image.as_deref())?;
         let mut failures = Vec::new();
 
-        for item in items {
+        let total = items.len();
+        for (index, item) in items.into_iter().enumerate() {
             let base_name = PathBuf::from(&item.source_path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "cutout".to_string());
 
-            let mut target = dest_dir.join(format!("{base_name}-cutout.{ext}"));
+            let stem = expand_filename_template(&template, &base_name, index + 1, total);
+            let mut target = dest_dir.join(format!("{stem}.{ext}"));
             // Avoid overwriting if two source files share a name (e.g. two
             // different folders both containing "photo.jpg" selected together).
             let mut suffix = 1;
             while target.exists() {
-                target = dest_dir.join(format!("{base_name}-cutout-{suffix}.{ext}"));
+                target = dest_dir.join(format!("{stem}-{suffix}.{ext}"));
                 suffix += 1;
             }
 
@@ -1394,6 +1642,12 @@ pub fn run() {
 
     memstat::log_memory("app startup (before model ever loaded)");
 
+    // Frees the loaded model after a pause in use (sooner in low-memory mode).
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        inference::unload_if_idle();
+    });
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1423,6 +1677,11 @@ pub fn run() {
             save_pasted_image,
             apply_touchup,
             clear_touchups,
+            keep_touchup,
+            generate_result_thumbnail,
+            erase_objects,
+            clear_erased,
+            save_photo,
             render_cutout_png,
             prepare_drag_file,
             list_custom_models,
@@ -1430,6 +1689,8 @@ pub fn run() {
             delete_custom_model,
             set_gpu_mode,
             gpu_status,
+            set_memory_options,
+            memory_status,
             check_for_updates,
             models_dl::bundled_models_status,
             models_dl::download_model,

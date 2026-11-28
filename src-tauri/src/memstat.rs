@@ -81,6 +81,47 @@ pub fn current_process_memory_mb() -> Option<(u64, u64)> {
     None
 }
 
+/// How much RAM this computer has in total, in MB, or None when it can't be
+/// read. Used by low-memory mode (Auto) to decide whether this is a PC with
+/// little memory.
+#[cfg(windows)]
+pub fn total_physical_memory_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: MEMORYSTATUSEX is plain data; dwLength is set as the API requires.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some(status.ullTotalPhys / (1024 * 1024))
+}
+
+#[cfg(target_os = "linux")]
+pub fn total_physical_memory_mb() -> Option<u64> {
+    // First line of /proc/meminfo: "MemTotal:       16318412 kB"
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+#[cfg(target_os = "macos")]
+pub fn total_physical_memory_mb() -> Option<u64> {
+    let output = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    let bytes: u64 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
+    Some(bytes / (1024 * 1024))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn total_physical_memory_mb() -> Option<u64> {
+    None
+}
+
 /// Logs current process memory with a stage label, or a plain "unavailable"
 /// note on non-Windows/failure, so the log always has a consistent line to
 /// look for regardless of platform.

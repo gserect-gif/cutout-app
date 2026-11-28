@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: models-v1-${{ runner.os }}
+          key: models-v2-${{ runner.os }}
 
       - name: Download AI models
         if: steps.models-cache.outputs.cache-hit != 'true'
@@ -100,6 +100,31 @@ jobs:
             fi
           done
 
+      # The object eraser's model (LaMa, Apache-2.0 licensed). It is optional on
+      # purpose: if this download fails the build still works and the release
+      # simply has no eraser model (the app then says it isn't installed). Only
+      # the Windows job packages it: the Full installer includes it, and it is
+      # published as a release file so the Lite installer, macOS and Linux can
+      # download it.
+      - name: Get the object eraser model (Windows)
+        id: eraser
+        if: matrix.os == 'windows-latest'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          if [ ! -s models/lama_fp32.onnx ]; then
+            curl -L --fail --retry 3 --retry-delay 5 -o models/lama_fp32.onnx "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx"
+          fi
+          size=$(wc -c < models/lama_fp32.onnx)
+          echo "lama_fp32.onnx: $size bytes"
+          if [ "$size" -lt 50000000 ]; then
+            rm -f models/lama_fp32.onnx
+            echo "lama_fp32.onnx is too small, the download probably failed" >&2
+            exit 1
+          fi
+
       - name: Install npm packages
         run: npm ci
 
@@ -114,16 +139,23 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $config = '{}'
+          $resources = [ordered]@{}
           try {
             Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.15.4" -OutFile "$env:RUNNER_TEMP\dml.zip"
             Expand-Archive -Path "$env:RUNNER_TEMP\dml.zip" -DestinationPath "$env:RUNNER_TEMP\dml" -Force
             Copy-Item "$env:RUNNER_TEMP\dml\bin\x64-win\DirectML.dll" "src-tauri\DirectML.dll" -ErrorAction Stop
             Get-Item "src-tauri\DirectML.dll" | Format-List Name, Length
-            $config = '{"bundle":{"resources":{"DirectML.dll":"DirectML.dll"}}}'
+            $resources["DirectML.dll"] = "DirectML.dll"
           } catch {
             Write-Host "::warning::Could not get DirectML.dll ($_). The installer is built without it."
           }
+          # The object eraser model goes into the Full installer when it was downloaded.
+          if (Test-Path "models/lama_fp32.onnx") {
+            $resources["../models/lama_fp32.onnx"] = "models/lama_fp32.onnx"
+          } else {
+            Write-Host "::warning::The object eraser model is missing, so the installer is built without it."
+          }
+          $config = @{ bundle = @{ resources = $resources } } | ConvertTo-Json -Depth 5
           Set-Content -Path "src-tauri\tauri.directml.conf.json" -Value $config -Encoding ascii
           Get-Content "src-tauri\tauri.directml.conf.json"
 
@@ -221,7 +253,7 @@ jobs:
           $conf = Get-Content "src-tauri/tauri.directml.conf.json" -Raw | ConvertFrom-Json -AsHashtable
           if (-not $conf.ContainsKey('bundle')) { $conf['bundle'] = @{} }
           if (-not $conf['bundle'].ContainsKey('resources')) { $conf['bundle']['resources'] = @{} }
-          foreach ($m in 'model.onnx', 'model_fp16.onnx', 'isnet-general-use.onnx') {
+          foreach ($m in 'model.onnx', 'model_fp16.onnx', 'isnet-general-use.onnx', 'lama_fp32.onnx') {
             $conf['bundle']['resources']["../models/$m"] = $null
           }
           $conf | ConvertTo-Json -Depth 10 | Set-Content "src-tauri/tauri.lite.conf.json" -Encoding ascii
@@ -248,6 +280,63 @@ jobs:
           $keep = Join-Path $env:RUNNER_TEMP "full-installer"
           if (Test-Path $keep) { Copy-Item "$keep/*" $nsis -Force }
           Get-ChildItem "$nsis/*.exe" | Format-Table Name, Length
+
+      # ---- Portable ZIPs (Windows) ----
+      # The same app without an installer: unzip it anywhere and run Cutout.exe.
+      # One ZIP has every model (Full), the other only the Fast model (Lite, the
+      # rest download from the release). Nothing is installed or registered; the
+      # app's settings still live in the user's AppData folder. The exe and
+      # DirectML.dll are the ones the installer build made. If this step fails the
+      # installers are still shipped (continue-on-error).
+      - name: Build the portable ZIPs (Windows)
+        id: portable
+        if: matrix.os == 'windows-latest'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $exe = "src-tauri/target/release/bgremover.exe"
+          if (-not (Test-Path $exe)) { throw "The app exe was not found at $exe." }
+          $out = "portable"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          function New-PortableFolder([string]$tag, [string[]]$models) {
+            $dir = Join-Path $out "$tag/Cutout"
+            New-Item -ItemType Directory -Force -Path (Join-Path $dir "models") | Out-Null
+            Copy-Item $exe (Join-Path $dir "Cutout.exe")
+            if (Test-Path "src-tauri/DirectML.dll") { Copy-Item "src-tauri/DirectML.dll" $dir }
+            foreach ($m in $models) { Copy-Item "models/$m" (Join-Path $dir "models") }
+            foreach ($f in 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
+              if (Test-Path $f) { Copy-Item $f $dir }
+            }
+            Set-Content (Join-Path $dir "README.txt") -Encoding ascii -Value @(
+              "Cutout $version (portable)",
+              "",
+              "Run Cutout.exe. Nothing is installed.",
+              "Needs the Microsoft WebView2 runtime (already part of Windows 11 and most Windows 10 PCs).",
+              "Settings and downloaded models are kept in your AppData folder, not in this folder.",
+              "https://github.com/gserect-gif/cutout-app"
+            )
+            return $dir
+          }
+
+          $fullModels = @('u2netp.onnx', 'isnet-general-use.onnx', 'model.onnx', 'model_fp16.onnx')
+          if (Test-Path "models/lama_fp32.onnx") { $fullModels += 'lama_fp32.onnx' }
+          $fullDir = New-PortableFolder 'full' $fullModels
+          $liteDir = New-PortableFolder 'lite' @('u2netp.onnx')
+
+          Compress-Archive -Path $fullDir -DestinationPath "$out/Cutout_${version}_x64_portable.zip" -CompressionLevel Optimal
+          Compress-Archive -Path $liteDir -DestinationPath "$out/Cutout_${version}_x64_portable-lite.zip" -CompressionLevel Optimal
+          Get-ChildItem "$out/*.zip" | Format-Table Name, Length
+
+      - name: Add the portable ZIPs to the draft release (Windows)
+        if: matrix.os == 'windows-latest' && startsWith(github.ref, 'refs/tags/') && steps.portable.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          files: portable/*.zip
 
       - name: Add the Lite installer to the draft release (Windows)
         if: matrix.os == 'windows-latest' && startsWith(github.ref, 'refs/tags/') && steps.lite.outcome == 'success'
@@ -281,6 +370,14 @@ jobs:
             $item = Get-Item "$out/$asset"
             $hash = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLower()
             $entries += [ordered]@{ key = $m.key; asset = $asset; size = $item.Length; sha256 = $hash }
+          }
+          # The object eraser model, when it was downloaded for this build.
+          if (Test-Path "models/lama_fp32.onnx") {
+            $asset = "cutout-model-eraser.onnx"
+            Copy-Item "models/lama_fp32.onnx" "$out/$asset"
+            $item = Get-Item "$out/$asset"
+            $hash = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLower()
+            $entries += [ordered]@{ key = 'eraser'; asset = $asset; size = $item.Length; sha256 = $hash }
           }
           @{ models = $entries } | ConvertTo-Json -Depth 5 | Set-Content "$out/models-manifest.json" -Encoding ascii
           Get-Content "$out/models-manifest.json"
@@ -368,6 +465,14 @@ jobs:
           files: |
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
+
+      - name: Upload the portable ZIPs (Windows)
+        if: matrix.os == 'windows-latest' && steps.portable.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cutout-Windows-portable
+          path: portable/*.zip
+          retention-days: 14
 
       - name: Upload installer
         uses: actions/upload-artifact@v4

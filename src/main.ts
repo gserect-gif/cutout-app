@@ -19,6 +19,7 @@ interface RemoveBackgroundResult {
   width: number;
   height: number;
   elapsedMs: number;
+  backend?: string | null; // what it ran on: "CPU" or a GPU technology such as "DirectML"
 }
 
 interface ExportInfo {
@@ -82,6 +83,13 @@ const batchStartBtn = document.getElementById("batchStartBtn") as HTMLButtonElem
 const batchCancelBtn = document.getElementById("batchCancelBtn") as HTMLButtonElement;
 const batchStatusText = document.getElementById("batchStatusText") as HTMLElement;
 const batchExportBtn = document.getElementById("batchExportBtn") as HTMLButtonElement;
+const batchTools = document.getElementById("batchTools") as HTMLElement;
+const batchViewToggle = document.getElementById("batchViewToggle") as HTMLElement;
+const sheetOptions = document.getElementById("sheetOptions") as HTMLElement;
+const sheetBgToggle = document.getElementById("sheetBgToggle") as HTMLElement;
+const sheetFlagCount = document.getElementById("sheetFlagCount") as HTMLElement;
+const sheetFixBtn = document.getElementById("sheetFixBtn") as HTMLButtonElement;
+const batchSheet = document.getElementById("batchSheet") as HTMLElement;
 
 const settingsBtn = document.getElementById("settingsBtn") as HTMLButtonElement;
 const settingsOverlay = document.getElementById("settingsOverlay") as HTMLElement;
@@ -103,6 +111,7 @@ let currentImagePath: string | null = null;
 let currentImageWidth = 0;
 let currentImageHeight = 0;
 let currentResultPath: string | null = null;
+let currentSourceName: string | null = null; // the user's own photo, which names the exported files
 let isProcessing = false;
 
 // Remembers the folder the user last exported to, within this session, so
@@ -117,10 +126,20 @@ interface BatchItem {
   resultPath?: string;
   error?: string;
   thumbPath?: string;
+  sheetThumb?: string; // preview of the finished cutout, for the contact sheet
+}
+
+/** The batch images being touched up one after another from the contact sheet. */
+interface BatchTouchup {
+  queue: BatchItem[]; // still to do after the current one
+  current: BatchItem;
 }
 
 let batchItems: BatchItem[] = [];
 let isBatchProcessing = false;
+const flaggedPaths = new Set<string>(); // batch images flagged on the contact sheet
+let sheetBg: "checker" | "light" | "dark" = "checker";
+let batchTouchup: BatchTouchup | null = null;
 
 const SUPPORTED_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif", "gif"];
 
@@ -153,6 +172,27 @@ function extOf(path: string): string {
   return dot === -1 ? "" : path.slice(dot + 1).toLowerCase();
 }
 
+/** The name of the user's own photo without its extension, which exported files are named after. */
+function sourceStem(): string {
+  return (currentSourceName ?? currentImagePath ?? "cutout").split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "cutout";
+}
+
+/**
+ * Builds an exported file's name (without the extension) from the user's
+ * pattern: {name} is the original file name, {n} the number in a batch.
+ * Matches the backend's expand_filename_template.
+ */
+function expandFileTemplate(template: string, name: string, n: number, total: number): string {
+  const pattern = template.trim() || DEFAULT_FILE_TEMPLATE;
+  const width = Math.max(2, String(total).length);
+  const text = pattern.split("{name}").join(name).split("{n}").join(String(n).padStart(width, "0"));
+  const clean = text
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "")
+    .trim()
+    .replace(/[. ]+$/, "");
+  return clean || `${name}-cutout`;
+}
+
 function resetWorkspace() {
   resetZoomIfReady();
   exportPopover.classList.add("hidden");
@@ -160,7 +200,12 @@ function resetWorkspace() {
   currentImageWidth = 0;
   currentImageHeight = 0;
   currentResultPath = null;
+  currentSourceName = null;
   isProcessing = false;
+  if (eraseActive) endErase();
+  eraseHistory = [];
+  updateSavePhotoBtn();
+  void invoke("clear_erased").catch(() => {});
 
   originalImg.src = "";
   resultImg.src = "";
@@ -183,6 +228,11 @@ function resetWorkspace() {
 function resetBatchWorkspace() {
   exportPopover.classList.add("hidden");
   batchItems = [];
+  batchTouchup = null;
+  flaggedPaths.clear();
+  batchSheet.innerHTML = "";
+  setBatchView("list");
+  updateBatchTools();
   isBatchProcessing = false;
   batchList.innerHTML = "";
   batchExportBtn.disabled = true;
@@ -216,6 +266,11 @@ async function loadImageFromPath(path: string) {
     currentImagePath = info.path;
     currentImageWidth = info.width;
     currentImageHeight = info.height;
+    currentSourceName = info.path;
+    if (eraseActive) endErase();
+    eraseHistory = [];
+    updateSavePhotoBtn();
+    void invoke("clear_erased").catch(() => {});
 
     // Clear the previous result before loading the new preview. Now that
     // both original and result images are loaded via the asset protocol
@@ -295,6 +350,10 @@ function loadBatchFromPaths(paths: string[]) {
   }));
 
   renderBatchList();
+  flaggedPaths.clear();
+  batchTouchup = null;
+  setBatchView("list");
+  updateBatchTools();
   void loadBatchThumbnails();
   batchSummary.textContent = `${supported.length} image${supported.length === 1 ? "" : "s"} selected`;
   if (skipped > 0) {
@@ -408,8 +467,12 @@ listen<BatchItemResult>("batch-progress", (event) => {
 
 batchStartBtn.addEventListener("click", async () => {
   if (isBatchProcessing || batchItems.length === 0) return;
+  warnIfHeavyModel(batchModelSelect.value);
 
   isBatchProcessing = true;
+  flaggedPaths.clear();
+  setBatchView("list");
+  updateBatchTools();
   batchStartBtn.disabled = true;
   batchStartBtn.classList.add("hidden");
   batchCancelBtn.classList.remove("hidden");
@@ -450,6 +513,7 @@ batchStartBtn.addEventListener("click", async () => {
     batchStartBtn.disabled = false;
     batchStartBtn.classList.remove("hidden");
     batchCancelBtn.classList.add("hidden");
+    updateBatchTools();
   }
 });
 
@@ -493,6 +557,7 @@ batchExportBtn.addEventListener("click", async () => {
       format: exportOptions.format,
       background: effectiveBackground(),
       backgroundImage: effectiveBackgroundImage(),
+      filenameTemplate: exportOptions.fileName,
       ...effectParams(),
     });
 
@@ -626,6 +691,13 @@ fileInput.addEventListener("change", () => {
 // ---------- New image ----------
 
 imageBackBtn.addEventListener("click", () => {
+  // While touching up batch images from the contact sheet, Back returns to the batch.
+  if (batchTouchup) {
+    batchTouchup.queue = [];
+    if (touchupActive) void finishTouchup();
+    else void returnToBatch();
+    return;
+  }
   resetWorkspace();
 });
 
@@ -633,6 +705,8 @@ imageBackBtn.addEventListener("click", () => {
 
 removeBgBtn.addEventListener("click", async () => {
   if (!currentImagePath || isProcessing) return;
+  if (eraseActive) endErase();
+  warnIfHeavyModel(modelSelect.value);
 
   isProcessing = true;
   removeBgBtn.disabled = true;
@@ -663,7 +737,10 @@ removeBgBtn.addEventListener("click", async () => {
     if (hasResultEffects()) void refreshResultPreview();
 
     setResultActionsEnabled(true);
-    setStatus(`Done in ${(result.elapsedMs / 1000).toFixed(1)}s · ${result.width} × ${result.height}px`, "success");
+    setStatus(
+      `Done in ${(result.elapsedMs / 1000).toFixed(1)}s \u00b7 ${result.width} \u00d7 ${result.height}px${backendNote(result.backend)}`,
+      "success",
+    );
   } catch (err) {
     const message = readableError(err);
     if (message === "Cancelled.") {
@@ -730,6 +807,7 @@ interface ExportOptions {
   subjectSize: number; // subject size as a percent of what fits inside the padding, 20-200
   subjectX: number; // -100 (left) to 100 (right), 0 = centred
   subjectY: number; // -100 (up) to 100 (down), 0 = centred
+  fileName: string; // pattern for exported file names: {name} = original name, {n} = number in a batch
 }
 
 interface Hsv {
@@ -739,6 +817,7 @@ interface Hsv {
 }
 
 const EXPORT_STORAGE_KEY = "cutout-export-options";
+const DEFAULT_FILE_TEMPLATE = "{name}-cutout";
 const FORMAT_LABELS: Record<ExportFormat, string> = { png: "PNG", jpg: "JPG", webp: "WebP" };
 const FORMAT_DIALOG_NAMES: Record<ExportFormat, string> = {
   png: "PNG Image",
@@ -841,6 +920,7 @@ const touchupRedoBtn = document.getElementById("touchupRedoBtn") as HTMLButtonEl
 const touchupDoneBtn = document.getElementById("touchupDoneBtn") as HTMLButtonElement;
 const touchupCanvas = document.getElementById("touchupCanvas") as HTMLCanvasElement;
 const brushCursor = document.getElementById("brushCursor") as HTMLElement;
+const fileNameTemplate = document.getElementById("fileNameTemplate") as HTMLInputElement;
 
 for (const preset of SIZE_PRESETS) {
   const opt = document.createElement("option");
@@ -933,6 +1013,7 @@ function loadExportOptions(): ExportOptions {
     subjectSize: 100,
     subjectX: 0,
     subjectY: 0,
+    fileName: DEFAULT_FILE_TEMPLATE,
   };
   try {
     const raw = window.localStorage.getItem(EXPORT_STORAGE_KEY);
@@ -973,6 +1054,10 @@ function loadExportOptions(): ExportOptions {
       subjectSize: clampInt(parsed.subjectSize, 20, 200, 100),
       subjectX: clampInt(parsed.subjectX, -100, 100, 0),
       subjectY: clampInt(parsed.subjectY, -100, 100, 0),
+      fileName:
+        typeof parsed.fileName === "string" && parsed.fileName.trim()
+          ? parsed.fileName.slice(0, 80)
+          : DEFAULT_FILE_TEMPLATE,
     };
   } catch {
     return fallback;
@@ -1189,6 +1274,7 @@ function updateExportUi(updateHexField = true) {
     }
   }
 
+  if (document.activeElement !== fileNameTemplate) fileNameTemplate.value = exportOptions.fileName;
   exportBtn.textContent = `Export ${FORMAT_LABELS[exportOptions.format]}`;
 
   // Show the chosen background behind the result so it's visible before
@@ -1992,6 +2078,11 @@ async function finishTouchup() {
   await flushTouchups();
   const changed = touchupHistory.length > 1;
   endTouchup();
+  // Touching up batch images from the contact sheet: keep the result and go on to the next one.
+  if (batchTouchup) {
+    await advanceBatchTouchup(changed);
+    return;
+  }
   if (changed) setStatus("Touch-up applied.", "success");
   else setStatus("");
   void refreshResultPreview();
@@ -2163,13 +2254,17 @@ window.addEventListener("keydown", (e) => {
 
 touchupBtn.addEventListener("click", () => {
   if (touchupActive) void finishTouchup();
-  else void startTouchup();
+  else {
+    if (eraseActive) endErase();
+    void startTouchup();
+  }
 });
 
 touchupDoneBtn.addEventListener("click", () => void finishTouchup());
 
 window.addEventListener("resize", () => {
   if (touchupActive) positionTouchupCanvas();
+  if (eraseActive) positionEraseCanvas();
 });
 
 // ---------- Copy to clipboard ----------
@@ -2236,7 +2331,7 @@ function prepareDragFiles(): Promise<DragFiles | null> {
   if (dragCache && dragCache.signature === signature) return Promise.resolve(dragCache.files);
   if (dragPreparing && dragPreparing.signature === signature) return dragPreparing.promise;
 
-  const stem = (currentImagePath ?? "cutout").split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "cutout";
+  const stem = sourceStem();
   const promise: Promise<DragFiles | null> = invoke<DragFiles>("prepare_drag_file", {
     resultPath: currentResultPath,
     originalPath: currentImagePath,
@@ -2305,12 +2400,13 @@ exportBtn.addEventListener("click", async () => {
   isProcessing = true;
   removeBgBtn.disabled = true;
 
-  const baseName = currentImagePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "cutout";
+  const baseName = sourceStem();
+  const fileStem = expandFileTemplate(exportOptions.fileName, baseName, 1, 1);
   const format = exportOptions.format;
 
   try {
     const destination = await save({
-      defaultPath: lastExportDir ? `${lastExportDir}/${baseName}-cutout.${format}` : `${baseName}-cutout.${format}`,
+      defaultPath: lastExportDir ? `${lastExportDir}/${fileStem}.${format}` : `${fileStem}.${format}`,
       filters: [{ name: FORMAT_DIALOG_NAMES[format], extensions: [format] }],
     });
     if (!destination) return;
@@ -2395,7 +2491,7 @@ window.addEventListener("keydown", (e) => {
   if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
 
   if (e.key === "Enter") {
-    if (touchupActive) return;
+    if (touchupActive || eraseActive) return;
     if (!workspace.classList.contains("hidden") && !removeBgBtn.disabled) {
       removeBgBtn.click();
     } else if (!batchWorkspace.classList.contains("hidden") && !batchStartBtn.disabled) {
@@ -2406,6 +2502,8 @@ window.addEventListener("keydown", (e) => {
       exportPopover.classList.add("hidden");
     } else if (touchupActive) {
       void finishTouchup();
+    } else if (eraseActive) {
+      endErase();
     } else if (!settingsOverlay.classList.contains("hidden")) {
       settingsOverlay.classList.add("hidden");
     } else if (isProcessing && !cancelBtn.classList.contains("hidden")) {
@@ -2415,7 +2513,8 @@ window.addEventListener("keydown", (e) => {
     } else if (isBatchProcessing) {
       batchCancelBtn.click();
     } else if (!workspace.classList.contains("hidden")) {
-      resetWorkspace();
+      if (batchTouchup) void returnToBatch();
+      else resetWorkspace();
     } else if (!batchWorkspace.classList.contains("hidden")) {
       resetBatchWorkspace();
     }
@@ -2458,6 +2557,7 @@ themeToggle.addEventListener("click", (e) => {
 settingsBtn.addEventListener("click", () => {
   settingsOverlay.classList.remove("hidden");
   void refreshGpuStatus();
+  void refreshMemoryStatus();
 });
 
 settingsCloseBtn.addEventListener("click", () => {
@@ -3028,6 +3128,7 @@ interface GpuStatus {
   card: string | null; // the graphics card that will be used
   adapters: GpuAdapterInfo[]; // every graphics adapter found
   lastBackend: string | null; // what the most recent cutout ran on
+  lastError: string | null; // why the GPU couldn't be used the last time it was tried
 }
 
 type GpuMode = "auto" | "on" | "off";
@@ -3074,6 +3175,9 @@ async function refreshGpuStatus() {
     } else if (s.usingGpu && s.lastBackend) {
       text += ` The last cutout ran on the GPU (${s.lastBackend}).`;
     }
+    if (s.lastError) {
+      text += ` Reason: ${s.lastError.slice(0, 300)}`;
+    }
     gpuStatusText.textContent = text;
   } catch (err) {
     console.warn("gpu_status failed:", err);
@@ -3093,6 +3197,102 @@ gpuToggle.addEventListener("click", async (e) => {
     showToast(readableError(err), true);
   }
   await refreshGpuStatus();
+});
+
+/** " \u00b7 CPU" or " \u00b7 GPU (DirectML)" for the status line after a cutout. */
+function backendNote(backend: string | null | undefined): string {
+  if (!backend) return "";
+  return backend === "CPU" ? " \u00b7 CPU" : ` \u00b7 GPU (${backend})`;
+}
+
+// ---------- Memory and speed ----------
+// Low-memory mode (for PCs with little RAM) and the processing resolution.
+// The backend does the work; this keeps the choice and shows the status.
+
+interface MemoryStatus {
+  totalMb: number | null;
+  lowMemory: boolean; // low-memory mode is in effect now
+  mode: "auto" | "on" | "off";
+  resolutionMode: "auto" | "full" | "reduced";
+  resolutionPercent: number; // share of a model's own size the AI runs at
+}
+
+type LowMemMode = "auto" | "on" | "off";
+type ResMode = "auto" | "full" | "reduced";
+
+const LOWMEM_STORAGE_KEY = "cutout-lowmem-mode";
+const RES_STORAGE_KEY = "cutout-res-mode";
+const HEAVY_MODELS = ["best", "best-plus"]; // the models that use the most memory
+const lowMemToggle = document.getElementById("lowMemToggle") as HTMLElement;
+const lowMemStatusText = document.getElementById("lowMemStatusText") as HTMLElement;
+const resToggle = document.getElementById("resToggle") as HTMLElement;
+const resStatusText = document.getElementById("resStatusText") as HTMLElement;
+
+let lowMemMode: LowMemMode = (() => {
+  const saved = window.localStorage.getItem(LOWMEM_STORAGE_KEY);
+  return saved === "on" || saved === "off" ? saved : "auto";
+})();
+let resMode: ResMode = (() => {
+  const saved = window.localStorage.getItem(RES_STORAGE_KEY);
+  return saved === "full" || saved === "reduced" ? saved : "auto";
+})();
+let memoryStatus: MemoryStatus | null = null;
+const warnedHeavyModels = new Set<string>();
+
+/** Once per model and session: a heads-up before a memory-hungry model runs while low-memory mode is on. */
+function warnIfHeavyModel(key: string) {
+  if (!memoryStatus?.lowMemory || !HEAVY_MODELS.includes(key) || warnedHeavyModels.has(key)) return;
+  warnedHeavyModels.add(key);
+  showToast("Heads-up: this model uses a lot of memory. On a PC with little RAM, Balanced is the safer choice.");
+}
+
+async function refreshMemoryStatus() {
+  for (const btn of lowMemToggle.querySelectorAll<HTMLButtonElement>(".theme-option")) {
+    btn.classList.toggle("active", btn.dataset.lowmem === lowMemMode);
+  }
+  for (const btn of resToggle.querySelectorAll<HTMLButtonElement>(".theme-option")) {
+    btn.classList.toggle("active", btn.dataset.res === resMode);
+  }
+  try {
+    const s = await invoke<MemoryStatus>("memory_status");
+    memoryStatus = s;
+    const ram = s.totalMb ? ` Your PC has ${(s.totalMb / 1024).toFixed(1)} GB of memory.` : "";
+    lowMemStatusText.textContent = `${s.lowMemory ? "Low-memory mode is on." : "Low-memory mode is off."}${ram}`;
+    resStatusText.textContent =
+      s.resolutionPercent >= 100
+        ? "Full: the AI runs at each model's own size."
+        : `Reduced: the AI runs at about ${s.resolutionPercent}% of each model's own size.`;
+  } catch (err) {
+    console.warn("memory_status failed:", err);
+  }
+}
+
+async function applyMemoryOptions() {
+  window.localStorage.setItem(LOWMEM_STORAGE_KEY, lowMemMode);
+  window.localStorage.setItem(RES_STORAGE_KEY, resMode);
+  try {
+    await invoke("set_memory_options", { lowmem: lowMemMode, resolution: resMode });
+  } catch (err) {
+    console.error("set_memory_options failed:", err);
+    showToast(readableError(err), true);
+  }
+  await refreshMemoryStatus();
+  // The model list marks the memory-hungry models while low-memory mode is on.
+  await initModelPicker();
+}
+
+lowMemToggle.addEventListener("click", (e) => {
+  const mode = (e.target as HTMLElement).closest<HTMLButtonElement>(".theme-option")?.dataset.lowmem;
+  if (mode !== "auto" && mode !== "on" && mode !== "off") return;
+  lowMemMode = mode;
+  void applyMemoryOptions();
+});
+
+resToggle.addEventListener("click", (e) => {
+  const mode = (e.target as HTMLElement).closest<HTMLButtonElement>(".theme-option")?.dataset.res;
+  if (mode !== "auto" && mode !== "full" && mode !== "reduced") return;
+  resMode = mode;
+  void applyMemoryOptions();
 });
 
 // ---------- Update check ----------
@@ -3148,6 +3348,7 @@ const MODEL_NAMES: Record<string, string> = {
   balanced: "Balanced (IS-Net)",
   best: "Best (BiRefNet Lite)",
   "best-plus": "Best+ (BiRefNet Full)",
+  eraser: "Object eraser (LaMa)",
 };
 const MODEL_STORAGE_KEY = "cutout-model";
 
@@ -3174,6 +3375,13 @@ function setModelSelectsLoading(loading: boolean) {
 async function initModelPicker() {
   setModelSelectsLoading(true);
 
+  // Whether low-memory mode is on decides the default model and the labels.
+  try {
+    memoryStatus = await invoke<MemoryStatus>("memory_status");
+  } catch (err) {
+    console.warn("memory_status failed:", err);
+  }
+
   let models: ModelAvailability[] = [];
   try {
     models = await invoke<ModelAvailability[]>("list_available_models");
@@ -3188,11 +3396,16 @@ async function initModelPicker() {
     usable.length > 0 ? usable : [{ key: "best", available: true, sizeMb: null, description: "" }];
 
   const stored = window.localStorage.getItem(MODEL_STORAGE_KEY);
-  const selected = options.some((m) => m.key === stored)
-    ? stored!
-    : options.some((m) => m.key === "best")
-      ? "best"
-      : options[0].key;
+  // Low-memory mode starts on Balanced (when there is no earlier choice), the
+  // lighter model; otherwise Best, as before.
+  const lowMem = memoryStatus?.lowMemory ?? false;
+  const preferred =
+    lowMem && options.some((m) => m.key === "balanced")
+      ? "balanced"
+      : options.some((m) => m.key === "best")
+        ? "best"
+        : options[0].key;
+  const selected = options.some((m) => m.key === stored) ? stored! : preferred;
 
   currentModelKey = selected;
 
@@ -3201,7 +3414,7 @@ async function initModelPicker() {
   let someMissing = false;
   try {
     const status = await invoke<BundledModelStatus[]>("bundled_models_status");
-    someMissing = status.some((s) => !s.installed);
+    someMissing = status.some((s) => s.key !== "eraser" && !s.installed);
   } catch (err) {
     console.warn("bundled_models_status failed:", err);
   }
@@ -3212,7 +3425,7 @@ async function initModelPicker() {
     for (const m of options) {
       const opt = document.createElement("option");
       opt.value = m.key;
-      opt.textContent = m.name ?? MODEL_NAMES[m.key] ?? m.key;
+      opt.textContent = (m.name ?? MODEL_NAMES[m.key] ?? m.key) + (lowMem && HEAVY_MODELS.includes(m.key) ? " \u00b7 high memory" : "");
       const sizeNote = m.sizeMb != null ? ` (${m.sizeMb} MB)` : "";
       opt.title = `${m.description}${sizeNote}`;
       select.appendChild(opt);
@@ -3245,6 +3458,7 @@ async function initModelPicker() {
       currentModelKey = source.value;
       modelSelect.value = source.value;
       batchModelSelect.value = source.value;
+      warnIfHeavyModel(source.value);
       const desc = modelOptions.find((m) => m.key === source.value)?.description ?? "";
       modelSelect.title = desc;
       batchModelSelect.title = desc;
@@ -3415,6 +3629,560 @@ function openSettingsAtModels() {
   window.setTimeout(() => modelsSection.scrollIntoView({ block: "center" }), 50);
 }
 
+// ---------- Batch contact sheet ----------
+// After a batch, a grid of the finished cutouts on a checkerboard, light or
+// dark backdrop, so bad edges show without opening every file. Click a cutout
+// to flag it, then send only the flagged ones to the touch-up brush.
+
+function updateBatchTools() {
+  const anyDone = batchItems.some((i) => i.status === "done" && !!i.resultPath);
+  batchTools.classList.toggle("hidden", !anyDone || isBatchProcessing);
+  updateSheetToolbar();
+}
+
+function flaggedItems(): BatchItem[] {
+  return batchItems.filter((i) => flaggedPaths.has(i.sourcePath) && i.status === "done" && !!i.resultPath);
+}
+
+function updateSheetToolbar() {
+  const count = flaggedItems().length;
+  sheetFlagCount.textContent = count > 0 ? `${count} flagged` : "Click a cutout to flag it";
+  sheetFixBtn.disabled = count === 0 || isBatchProcessing;
+  sheetFixBtn.textContent = count > 0 ? `Touch up flagged (${count})` : "Touch up flagged";
+}
+
+function setBatchView(view: "list" | "sheet") {
+  for (const btn of batchViewToggle.querySelectorAll<HTMLButtonElement>(".theme-option")) {
+    btn.classList.toggle("active", btn.dataset.view === view);
+  }
+  batchList.classList.toggle("hidden", view === "sheet");
+  batchSheet.classList.toggle("hidden", view !== "sheet");
+  sheetOptions.classList.toggle("hidden", view !== "sheet");
+  if (view === "sheet") {
+    renderSheet();
+    void loadSheetThumbnails();
+  }
+  updateSheetToolbar();
+}
+
+function renderSheet() {
+  batchSheet.innerHTML = "";
+  batchSheet.dataset.bg = sheetBg;
+  for (const btn of sheetBgToggle.querySelectorAll<HTMLButtonElement>(".theme-option")) {
+    btn.classList.toggle("active", btn.dataset.sheetbg === sheetBg);
+  }
+
+  const done = batchItems.filter((i) => i.status === "done" && !!i.resultPath);
+  if (done.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "sheet-empty";
+    empty.textContent = "No finished cutouts yet.";
+    batchSheet.appendChild(empty);
+    return;
+  }
+
+  for (const item of done) {
+    const flagged = flaggedPaths.has(item.sourcePath);
+    const cell = document.createElement("div");
+    cell.className = flagged ? "sheet-cell flagged" : "sheet-cell";
+    cell.dataset.path = item.sourcePath;
+    cell.title = "Click to flag it for touch-up. Double-click to touch it up now.";
+
+    const thumb = document.createElement("div");
+    thumb.className = "sheet-thumb";
+    const img = document.createElement("img");
+    img.className = "sheet-img";
+    img.alt = item.fileName;
+    img.draggable = false;
+    if (item.sheetThumb) img.src = convertFileSrc(item.sheetThumb);
+    thumb.appendChild(img);
+
+    const badge = document.createElement("span");
+    badge.className = "sheet-flag";
+    badge.textContent = flagged ? "\u2713" : "";
+
+    const name = document.createElement("div");
+    name.className = "sheet-name";
+    name.textContent = item.fileName;
+
+    cell.append(thumb, badge, name);
+    cell.addEventListener("click", () => toggleFlag(item.sourcePath));
+    cell.addEventListener("dblclick", () => void startBatchTouchup([item]));
+    batchSheet.appendChild(cell);
+  }
+}
+
+function toggleFlag(path: string) {
+  if (flaggedPaths.has(path)) flaggedPaths.delete(path);
+  else flaggedPaths.add(path);
+  const flagged = flaggedPaths.has(path);
+  const cell = batchSheet.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`);
+  cell?.classList.toggle("flagged", flagged);
+  const badge = cell?.querySelector<HTMLElement>(".sheet-flag");
+  if (badge) badge.textContent = flagged ? "\u2713" : "";
+  updateSheetToolbar();
+}
+
+// Small previews of the finished cutouts, made one at a time so a big batch
+// never holds many full-size images in memory at once.
+let sheetThumbsRunning = false;
+
+async function loadSheetThumbnails() {
+  if (sheetThumbsRunning) return;
+  sheetThumbsRunning = true;
+  try {
+    const items = batchItems;
+    for (const item of items) {
+      if (batchItems !== items) return; // a new batch replaced this one
+      if (item.status !== "done" || !item.resultPath || item.sheetThumb) continue;
+      const path = item.resultPath;
+      try {
+        const thumb = await invoke<string>("generate_result_thumbnail", { path, size: 320 });
+        if (batchItems !== items || item.resultPath !== path) continue;
+        item.sheetThumb = thumb;
+        const img = batchSheet.querySelector<HTMLImageElement>(`[data-path="${CSS.escape(item.sourcePath)}"] .sheet-img`);
+        if (img) img.src = convertFileSrc(thumb);
+      } catch (err) {
+        console.warn("result thumbnail failed for", item.sourcePath, err);
+      }
+    }
+  } finally {
+    sheetThumbsRunning = false;
+  }
+}
+
+batchViewToggle.addEventListener("click", (e) => {
+  const view = (e.target as HTMLElement).closest<HTMLButtonElement>(".theme-option")?.dataset.view;
+  if (view === "list" || view === "sheet") setBatchView(view);
+});
+
+sheetBgToggle.addEventListener("click", (e) => {
+  const bg = (e.target as HTMLElement).closest<HTMLButtonElement>(".theme-option")?.dataset.sheetbg;
+  if (bg !== "checker" && bg !== "light" && bg !== "dark") return;
+  sheetBg = bg;
+  renderSheet();
+});
+
+sheetFixBtn.addEventListener("click", () => void startBatchTouchup(flaggedItems()));
+
+// ---------- Touch up the flagged batch images ----------
+// Opens each flagged image in the touch-up brush, one after another. When one
+// is done its result replaces the batch result, so Export All uses it.
+
+async function startBatchTouchup(items: BatchItem[]) {
+  const ready = items.filter((i) => i.status === "done" && !!i.resultPath);
+  if (ready.length === 0 || batchTouchup || isBatchProcessing) return;
+  batchTouchup = { queue: ready.slice(1), current: ready[0] };
+  await openBatchItemForTouchup(ready[0]);
+}
+
+async function openBatchItemForTouchup(item: BatchItem) {
+  const resultPath = item.resultPath;
+  if (!resultPath) {
+    await advanceBatchTouchup(false);
+    return;
+  }
+  batchWorkspace.classList.add("hidden");
+  currentImagePath = null; // stays null if the photo can't be opened
+  await loadImageFromPath(item.sourcePath);
+  if ((currentImagePath as string | null) === null) {
+    await advanceBatchTouchup(false);
+    return;
+  }
+  currentResultPath = resultPath;
+  await showResultFile(resultPath);
+  resultImg.classList.remove("hidden");
+  resultPlaceholder.classList.add("hidden");
+  setResultActionsEnabled(true);
+  await startTouchup();
+}
+
+/** Called when touch-up of one batch image ends: keeps its result, then opens the next flagged image or returns to the batch. */
+async function advanceBatchTouchup(changed: boolean) {
+  const state = batchTouchup;
+  if (!state) return;
+  const item = state.current;
+
+  if (changed && currentResultPath) {
+    item.resultPath = currentResultPath;
+    item.sheetThumb = undefined; // its preview has to be made again
+    // Leaving the image deletes touch-up files, except one marked to keep.
+    try {
+      await invoke("keep_touchup", { path: currentResultPath });
+    } catch (err) {
+      console.warn("keep_touchup failed:", err);
+    }
+  }
+  flaggedPaths.delete(item.sourcePath);
+
+  const next = state.queue.shift();
+  if (next) {
+    state.current = next;
+    await openBatchItemForTouchup(next);
+    return;
+  }
+  await returnToBatch();
+}
+
+/** Leaves the single-image screen and shows the batch (its contact sheet) again. */
+async function returnToBatch() {
+  batchTouchup = null;
+  resetWorkspace();
+  dropzone.classList.add("hidden");
+  batchWorkspace.classList.remove("hidden");
+  setBatchView("sheet");
+  updateBatchTools();
+  setBatchStatus("Touch-ups saved. Export All uses the touched-up results.", "success");
+}
+
+// ---------- File name pattern ----------
+
+fileNameTemplate.addEventListener("input", () => {
+  exportOptions.fileName = fileNameTemplate.value.trim() ? fileNameTemplate.value.slice(0, 80) : DEFAULT_FILE_TEMPLATE;
+  saveExportOptions();
+});
+
+fileNameTemplate.addEventListener("blur", () => {
+  fileNameTemplate.value = exportOptions.fileName;
+});
+
+// ---------- Object eraser ----------
+// Paint over something in the photo and Cutout removes it and fills the gap
+// (the LaMa model, on the CPU). The photo that comes out replaces the Original
+// in the window, so you can erase more, or remove the background of it.
+
+/** A stroke for the eraser: radius and points are in the photo's own pixels. */
+interface EraseStroke {
+  radius: number;
+  points: [number, number][];
+}
+
+const eraseBtn = document.getElementById("eraseBtn") as HTMLButtonElement;
+const eraseBar = document.getElementById("eraseBar") as HTMLElement;
+const eraseBrushSize = document.getElementById("eraseBrushSize") as HTMLInputElement;
+const eraseUndoBtn = document.getElementById("eraseUndoBtn") as HTMLButtonElement;
+const eraseApplyBtn = document.getElementById("eraseApplyBtn") as HTMLButtonElement;
+const eraseDoneBtn = document.getElementById("eraseDoneBtn") as HTMLButtonElement;
+const eraseCanvas = document.getElementById("eraseCanvas") as HTMLCanvasElement;
+const savePhotoBtn = document.getElementById("savePhotoBtn") as HTMLButtonElement;
+
+let eraseActive = false;
+let eraseBusy = false; // true while the backend is erasing
+let eraseHistory: string[] = []; // photo files, the user's own first; the last one is shown
+let erasePending: EraseStroke[] = []; // painted, not yet erased
+let eraseOverlay: OverlayStroke[] = []; // what the overlay shows until Erase it is pressed
+let eraseActiveStroke: EraseStroke | null = null;
+let eraseActiveOverlay: OverlayStroke | null = null;
+
+function updateEraseCursor() {
+  const diameter = Number(eraseBrushSize.value);
+  brushCursor.style.width = `${diameter}px`;
+  brushCursor.style.height = `${diameter}px`;
+}
+
+function updateEraseButtons() {
+  const painting = erasePending.length > 0 || !!eraseActiveStroke;
+  eraseApplyBtn.disabled = eraseBusy || erasePending.length === 0;
+  eraseUndoBtn.disabled = eraseBusy || (!painting && eraseHistory.length <= 1);
+  eraseDoneBtn.disabled = eraseBusy;
+}
+
+/** Lays the overlay canvas exactly over the Original image. */
+function positionEraseCanvas() {
+  eraseCanvas.style.left = `${originalImg.offsetLeft}px`;
+  eraseCanvas.style.top = `${originalImg.offsetTop}px`;
+  eraseCanvas.style.width = `${originalImg.offsetWidth}px`;
+  eraseCanvas.style.height = `${originalImg.offsetHeight}px`;
+  eraseCanvas.width = Math.max(1, originalImg.offsetWidth);
+  eraseCanvas.height = Math.max(1, originalImg.offsetHeight);
+  redrawEraseOverlay();
+}
+
+function redrawEraseOverlay() {
+  const ctx = eraseCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, eraseCanvas.width, eraseCanvas.height);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(255, 59, 48, 0.55)";
+  ctx.fillStyle = "rgba(255, 59, 48, 0.55)";
+  for (const stroke of eraseOverlay) {
+    ctx.lineWidth = stroke.width;
+    if (stroke.points.length === 1) {
+      ctx.beginPath();
+      ctx.arc(stroke.points[0][0], stroke.points[0][1], stroke.width / 2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(stroke.points[0][0], stroke.points[0][1]);
+      for (const p of stroke.points.slice(1)) ctx.lineTo(p[0], p[1]);
+      ctx.stroke();
+    }
+  }
+}
+
+/** Shows a photo file as the Original and makes it the image that everything else works on. */
+async function showPhoto(path: string) {
+  const info = await invoke<LoadedImageInfo>("load_image", { path });
+  currentImagePath = info.path;
+  currentImageWidth = info.width;
+  currentImageHeight = info.height;
+  await new Promise<void>((resolve) => {
+    originalImg.onload = () => {
+      originalImg.onload = null;
+      resolve();
+    };
+    originalImg.onerror = () => {
+      originalImg.onerror = null;
+      resolve();
+    };
+    originalImg.src = `${convertFileSrc(info.path)}?t=${Date.now()}`;
+  });
+  fileDimsEl.textContent = `${info.width} \u00d7 ${info.height}px`;
+  positionEraseCanvas();
+  updateSavePhotoBtn();
+}
+
+/** "Save photo" shows once the photo has been changed by the eraser. */
+function updateSavePhotoBtn() {
+  savePhotoBtn.classList.toggle("hidden", eraseHistory.length <= 1);
+}
+
+savePhotoBtn.addEventListener("click", async () => {
+  if (!currentImagePath || eraseHistory.length <= 1 || eraseBusy) return;
+  const baseName = sourceStem();
+  try {
+    const destination = await save({
+      defaultPath: lastExportDir ? `${lastExportDir}/${baseName}-erased.png` : `${baseName}-erased.png`,
+      filters: [
+        { name: "PNG Image", extensions: ["png"] },
+        { name: "JPEG Image", extensions: ["jpg"] },
+      ],
+    });
+    if (!destination) return;
+    const dir = destination.slice(0, Math.max(destination.lastIndexOf("\\"), destination.lastIndexOf("/")));
+    if (dir) lastExportDir = dir;
+
+    setStatus("Saving the photo\u2026");
+    await invoke("save_photo", { path: currentImagePath, destination });
+    setStatus(`Saved to ${destination}`, "success");
+    showToast("Photo saved.");
+    try {
+      await revealItemInDir(destination);
+    } catch (revealErr) {
+      console.warn("Could not reveal the saved photo:", revealErr);
+    }
+  } catch (err) {
+    console.error("save_photo failed:", err);
+    showToast(readableError(err), true);
+    setStatus("Couldn't save the photo.", "error");
+  }
+});
+
+/** A changed photo makes the old cutout out of date: clear it, so the background is removed again from the new photo. */
+function dropResultAfterPhotoChange() {
+  currentResultPath = null;
+  resultImg.src = "";
+  resultImg.classList.add("hidden");
+  resultPlaceholder.classList.remove("hidden");
+  setResultActionsEnabled(false);
+}
+
+async function startErase() {
+  if (!currentImagePath || isProcessing || eraseActive) return;
+  if (touchupActive) {
+    showToast("Press Done on the touch-up first.", true);
+    return;
+  }
+
+  // The eraser needs its own model (a download in the Lite installer).
+  try {
+    const status = await invoke<BundledModelStatus[]>("bundled_models_status");
+    const eraser = status.find((s) => s.key === "eraser");
+    if (eraser && !eraser.installed) {
+      showToast("The object eraser model isn't installed yet. Download it in Settings > Models.", true);
+      openSettingsAtModels();
+      return;
+    }
+  } catch (err) {
+    console.warn("bundled_models_status failed:", err);
+  }
+
+  setCompare(false);
+  eraseActive = true;
+  if (eraseHistory.length === 0) eraseHistory = [currentImagePath];
+  erasePending = [];
+  eraseOverlay = [];
+  eraseActiveStroke = null;
+  eraseActiveOverlay = null;
+
+  exportPopover.classList.add("hidden");
+  eraseBar.classList.remove("hidden");
+  eraseCanvas.classList.remove("hidden");
+  eraseBtn.classList.add("active-tool");
+  positionEraseCanvas();
+  updateEraseCursor();
+  updateEraseButtons();
+  setStatus("Erase object: paint over what you want gone in the Original, then press Erase it.");
+}
+
+/** Leaves the eraser. Strokes that were not erased yet are dropped. */
+function endErase() {
+  eraseActive = false;
+  erasePending = [];
+  eraseOverlay = [];
+  eraseActiveStroke = null;
+  eraseActiveOverlay = null;
+  eraseBar.classList.add("hidden");
+  eraseCanvas.classList.add("hidden");
+  brushCursor.classList.add("hidden");
+  eraseBtn.classList.remove("active-tool");
+  redrawEraseOverlay();
+}
+
+async function applyErase() {
+  if (!eraseActive || eraseBusy || erasePending.length === 0 || !currentImagePath) return;
+
+  eraseBusy = true;
+  updateEraseButtons();
+  const strokes = erasePending;
+  setStatus("Erasing\u2026 this can take a few seconds.");
+  try {
+    const newPath = await invoke<string>("erase_objects", { path: currentImagePath, strokes });
+    eraseHistory.push(newPath);
+    await showPhoto(newPath);
+    erasePending = [];
+    eraseOverlay = [];
+    redrawEraseOverlay();
+    dropResultAfterPhotoChange();
+    setStatus("Erased. Paint more, press Done, or remove the background.", "success");
+  } catch (err) {
+    console.error("erase_objects failed:", err);
+    showToast(readableError(err), true);
+    setStatus("Erasing failed.", "error");
+  } finally {
+    eraseBusy = false;
+    updateEraseButtons();
+  }
+}
+
+async function undoErase() {
+  if (!eraseActive || eraseBusy) return;
+
+  // Strokes that are not erased yet are simply dropped.
+  if (erasePending.length > 0) {
+    erasePending = [];
+    eraseOverlay = [];
+    redrawEraseOverlay();
+    updateEraseButtons();
+    return;
+  }
+  if (eraseHistory.length <= 1) return;
+
+  eraseBusy = true;
+  updateEraseButtons();
+  try {
+    eraseHistory.pop();
+    await showPhoto(eraseHistory[eraseHistory.length - 1]);
+    dropResultAfterPhotoChange();
+    setStatus("Erase undone.");
+  } catch (err) {
+    console.error("undo erase failed:", err);
+    showToast(readableError(err), true);
+  } finally {
+    eraseBusy = false;
+    updateEraseButtons();
+  }
+}
+
+eraseCanvas.addEventListener("pointerdown", (e) => {
+  if (!eraseActive || eraseBusy || e.button !== 0) return;
+  eraseCanvas.setPointerCapture(e.pointerId);
+
+  const rect = eraseCanvas.getBoundingClientRect();
+  const fx = (e.clientX - rect.left) / rect.width;
+  const fy = (e.clientY - rect.top) / rect.height;
+  const diameter = Number(eraseBrushSize.value);
+  // The brush ring is a fixed size on screen, so zooming in makes it cover fewer photo pixels.
+  const radius = (diameter / 2 / zoom) * (currentImageWidth / Math.max(1, originalImg.offsetWidth));
+
+  eraseActiveStroke = { radius, points: [[fx * currentImageWidth, fy * currentImageHeight]] };
+  eraseActiveOverlay = { erase: true, width: diameter / zoom, points: [[fx * eraseCanvas.width, fy * eraseCanvas.height]] };
+  eraseOverlay.push(eraseActiveOverlay);
+  redrawEraseOverlay();
+  updateEraseButtons();
+});
+
+eraseCanvas.addEventListener("pointermove", (e) => {
+  brushCursor.classList.remove("hidden");
+  brushCursor.style.left = `${e.clientX}px`;
+  brushCursor.style.top = `${e.clientY}px`;
+
+  if (!eraseActiveStroke || !eraseActiveOverlay || !eraseCanvas.hasPointerCapture(e.pointerId)) return;
+  const rect = eraseCanvas.getBoundingClientRect();
+  const fx = (e.clientX - rect.left) / rect.width;
+  const fy = (e.clientY - rect.top) / rect.height;
+
+  const cx = fx * eraseCanvas.width;
+  const cy = fy * eraseCanvas.height;
+  const last = eraseActiveOverlay.points[eraseActiveOverlay.points.length - 1];
+  if (Math.hypot(cx - last[0], cy - last[1]) < 0.5) return;
+
+  eraseActiveStroke.points.push([fx * currentImageWidth, fy * currentImageHeight]);
+  eraseActiveOverlay.points.push([cx, cy]);
+  redrawEraseOverlay();
+});
+
+function endEraseStroke() {
+  if (!eraseActiveStroke) return;
+  erasePending.push(eraseActiveStroke);
+  eraseActiveStroke = null;
+  eraseActiveOverlay = null;
+  updateEraseButtons();
+}
+
+eraseCanvas.addEventListener("pointerup", endEraseStroke);
+eraseCanvas.addEventListener("pointercancel", endEraseStroke);
+eraseCanvas.addEventListener("pointerleave", () => brushCursor.classList.add("hidden"));
+
+eraseBrushSize.addEventListener("input", updateEraseCursor);
+eraseUndoBtn.addEventListener("click", () => void undoErase());
+eraseApplyBtn.addEventListener("click", () => void applyErase());
+eraseDoneBtn.addEventListener("click", async () => {
+  // Paint that was not erased yet is erased first, so it is not lost silently.
+  if (erasePending.length > 0) await applyErase();
+  if (erasePending.length === 0) {
+    endErase();
+    setStatus(eraseHistory.length > 1 ? "Photo edited. Remove the background, or export." : "");
+  }
+});
+
+eraseBtn.addEventListener("click", () => {
+  if (eraseActive) void endErase();
+  else void startErase();
+});
+
+// Keyboard shortcuts while erasing: [ and ] change the brush size, Ctrl+Z undoes.
+window.addEventListener("keydown", (e) => {
+  if (!eraseActive) return;
+  const target = e.target as HTMLElement | null;
+  if (target && (target.tagName === "TEXTAREA" || (target.tagName === "INPUT" && (target as HTMLInputElement).type !== "range"))) {
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    void undoErase();
+  } else if (e.ctrlKey || e.metaKey || e.altKey) {
+    return;
+  } else if (e.key === "[" || e.key === "]") {
+    const step = e.key === "]" ? 8 : -8;
+    const min = Number(eraseBrushSize.min);
+    const max = Number(eraseBrushSize.max);
+    eraseBrushSize.value = String(Math.max(min, Math.min(max, Number(eraseBrushSize.value) + step)));
+    updateEraseCursor();
+  }
+});
+
 // ---------- Preview zoom & pan ----------
 // Both preview panes share one zoom level and pan offset so the original and
 // the result always show the same region — the point of comparing them.
@@ -3430,6 +4198,7 @@ function applyZoom() {
   originalImg.style.transform = t;
   resultImg.style.transform = t;
   touchupCanvas.style.transform = t;
+  eraseCanvas.style.transform = t;
   compareImg.style.transform = t;
   zoomResetBtn.textContent = zoom === 1 ? "1:1" : `${Math.round(zoom * 100)}%`;
   originalFrame.classList.toggle("zoomed", zoom > 1);
@@ -3475,7 +4244,7 @@ for (const frame of [originalFrame, resultFrame]) {
   );
 
   frame.addEventListener("dblclick", () => {
-    if (!touchupActive) resetZoom();
+    if (!touchupActive && !eraseActive) resetZoom();
   });
 
   let dragging = false;
@@ -3485,7 +4254,7 @@ for (const frame of [originalFrame, resultFrame]) {
   let startPanY = 0;
 
   frame.addEventListener("mousedown", (e) => {
-    if (zoom <= 1 || touchupActive) return;
+    if (zoom <= 1 || touchupActive || eraseActive) return;
     if ((e.target as HTMLElement).id === "compareSlider") return; // dragging the compare slider, not panning
     dragging = true;
     startX = e.clientX;
@@ -3528,7 +4297,11 @@ getVersion()
     appVersion.classList.remove("hidden");
   })
   .catch((err) => console.warn("couldn't read app version:", err));
-void initModelPicker();
+// Tell the backend the memory settings first, so the model list knows whether
+// low-memory mode is on.
+invoke("set_memory_options", { lowmem: lowMemMode, resolution: resMode })
+  .catch((err) => console.warn("set_memory_options failed:", err))
+  .then(() => initModelPicker());
 void refreshCustomModels();
 renderPresetSelect();
 void refreshModelDownloads(false);

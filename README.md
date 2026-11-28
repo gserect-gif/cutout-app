@@ -13,6 +13,71 @@ https://github.com/user-attachments/assets/6aed57b8-a1c2-4c5d-8acc-17a72fbd23e2
 
 https://github.com/user-attachments/assets/6539456f-e150-4a4b-8e6d-6c7438f2d857
 
+## New in 2.3.0
+
+<!-- Screenshots: only the newest "New in" section has them. When a new version is
+     released, take the screenshots out of the older sections so this page stays
+     short. The image files stay in docs/. -->
+
+### Object eraser
+
+Press **Erase object**, paint over something in the photo (a person, a sign,
+a stain) and press **Erase it**. Cutout removes it and fills the gap so the
+photo still looks whole. You can erase several things, undo, and then remove
+the background of the edited photo. It uses the LaMa model, which runs on the
+CPU and works on the area around what you painted, so the rest of the photo
+stays exactly as it was, at full resolution. The Full installer includes the
+model; with Lite, macOS and Linux you download it once in **Settings >
+Models**.
+
+![The Erase object button](docs/screenshot-erase-button.png)
+
+![The eraser's brush bar: size, Undo and Erase it](docs/screenshot-erase.png)
+
+![A lamp post removed from the photo with the object eraser](docs/screenshot-erase-result.png)
+
+### Batch contact sheet
+
+After a batch finishes, switch from **List** to **Contact sheet** to see every
+finished cutout at a glance. Flip the backdrop between checkerboard, light and
+dark to spot bad edges without opening each file. Click a cutout to flag it,
+then press **Touch up flagged** to open only those images, one after another,
+in the touch-up brush. Export All uses the touched-up results.
+
+![The batch contact sheet with the checkerboard, light and dark backdrops](docs/screenshot-contact-sheet.png)
+
+![A flagged image open in the touch-up brush](docs/screenshot-contact-sheet-touchup.png)
+
+### File names and presets
+
+Export options has a new **File name** pattern: `{name}` is the original file
+name and `{n}` is the number in a batch, for example `{name}-cutout` or
+`product-{n}`. It is saved with your presets.
+
+### Low-memory mode and a lighter app
+
+**Settings > Memory and speed** adds **Low-memory mode** (Auto turns it on
+below about 10 GB of RAM) and **Processing resolution** (Full or Reduced).
+Low-memory mode starts on the lighter Balanced model, marks the models that
+use a lot of memory, frees the model after a minute without use, and runs the
+AI at a reduced size. Reduced runs the AI at about 75% of a model's size: less
+memory and faster, but very fine detail such as hair can come out a little
+rougher. In every mode only one model stays in memory (the others are freed
+when you switch, and the loaded one after five idle minutes), a batch frees
+the cached photo when it starts, and on Windows Cutout runs at a lower
+priority while a cutout is made so the rest of the PC stays responsive.
+
+### Portable version
+
+The release also has Windows **portable ZIPs** (Full and Lite): unzip anywhere
+and run `Cutout.exe`, no installer. Settings and downloaded models are still
+kept in your AppData folder.
+
+### Which GPU ran it
+
+The status line after a cutout now ends with **CPU** or **GPU (DirectML)**, and
+**Settings > GPU acceleration** shows the reason when the GPU couldn't be used.
+
 ## New in 2.2.0
 
 ### Custom themes
@@ -74,41 +139,11 @@ Silicon Macs the graphics are built into the chip, so Auto uses the CPU
 there. Linux uses the CPU in this version (2.2.0 adds experimental Linux GPU
 support, see above).
 
-![GPU acceleration set to Auto](docs/screenshot-gpu-auto.png)
-
-![GPU acceleration set to On](docs/screenshot-gpu-on.png)
-
-![GPU acceleration set to Off](docs/screenshot-gpu-off.png)
-
 ### Check for updates
 
 **Settings > Updates > Check for updates** tells you if a newer version is
 available and opens the download page. Cutout only connects to GitHub when you
 click that button, never by itself.
-
-![Check for updates](docs/screenshot-updates.png)
-
-## Screenshots
-
-**Gradient background**
-
-![Gradient background](docs/screenshot-gradient.png)
-
-**Blurred photo background**
-
-![Blurred photo background](docs/screenshot-blur.png)
-
-**Export options: color adjust, flip and rotate, size, auto-crop**
-
-![Export options](docs/screenshot-export-options.png)
-
-**Your own models** (Settings > Custom models)
-
-![Custom models](docs/screenshot-custom-models.png)
-
-**Compare, touch up, copy and drag out**
-
-![Footer buttons](docs/screenshot-footer.png)
 
 ## Community
 
@@ -116,6 +151,15 @@ Encounter any bugs, technical problems or have some feedback? Join the
 Discord server: https://discord.gg/BZK6sst4KX
 
 You can also open an issue: https://github.com/gserect-gif/cutout-app/issues
+
+Reddit community: https://www.reddit.com/r/CutOutApp/
+
+## Support
+
+Cutout is free and open source, and it stays that way: no ads, no
+subscription, no paywalls. If you want to say thanks, you can buy me a coffee:
+https://buymeacoffee.com/gserectgif . Donations are optional and everyone gets
+the same app.
 
 ## Features
 
@@ -152,6 +196,13 @@ You can also open an issue: https://github.com/gserect-gif/cutout-app/issues
 - GPU acceleration that picks itself: Auto uses a dedicated graphics card and
   skips integrated graphics, with manual On and Off
 - Check for updates button (only connects to GitHub when you click it)
+- Object eraser: paint over something in the photo and Cutout removes it and
+  fills the gap
+- Batch contact sheet with a checkerboard, light or dark backdrop, flagging of
+  bad edges and a touch-up pass over only the flagged images
+- File name patterns for exports, saved with presets
+- Low-memory mode and a processing resolution setting for PCs with little RAM
+- Portable Windows ZIPs (no installer)
 
 ## Install (Windows)
 
@@ -159,6 +210,11 @@ You can also open an issue: https://github.com/gserect-gif/cutout-app/issues
    `Cutout_x.y.z_x64-lite-setup.exe` (Lite, small, downloads models on
    demand) from the Releases page.
 2. Run it.
+
+Prefer no installer? Download `Cutout_x.y.z_x64_portable.zip` (Full) or
+`Cutout_x.y.z_x64_portable-lite.zip` (Lite), unzip it anywhere and run
+`Cutout.exe`. It needs the Microsoft WebView2 runtime, which Windows 11 and
+most Windows 10 PCs already have.
 
 **Windows may show a blue "Windows protected your PC" (SmartScreen) warning.**
 This appears for any new app that isn't code-signed with a paid certificate,
@@ -174,7 +230,8 @@ this once.
   Sandy/Ivy Bridge) can't run the AI engine, and Cutout will tell you so when
   it starts.
 - 8 GB of RAM or more recommended. The Best models briefly use several GB
-  while processing an image.
+  while processing an image. With less memory, **Low-memory mode** (Settings >
+  Memory and speed) uses a lighter default and a smaller processing size.
 - No GPU needed. Cutout runs on the CPU. If you have a dedicated graphics
   card, the Auto setting uses it for a speedup (see "New in 2.1.0").
 
@@ -188,6 +245,11 @@ this once.
 | Best+ | slowest | Sharpest results, best for final exports |
 
 Licenses and credits for each model are in `THIRD_PARTY_NOTICES.md`.
+
+The **Object eraser** uses a separate model, LaMa (`lama_fp32.onnx`), which is
+not in the table above because it doesn't cut out backgrounds. It runs on the
+CPU, and it is included in the Full installer and a download for everything
+else (Settings > Models).
 
 ### Your own models
 
@@ -229,7 +291,8 @@ If something goes wrong, attach that file when you report the problem.
 You need Node.js (LTS), Rust, and on Windows the Microsoft C++ Build Tools
 ("Desktop development with C++"). WebView2 is preinstalled on Windows 11.
 
-1. The AI models are not stored in git. Put these four files in `models/`:
+1. The AI models are not stored in git. Put these four files in `models/` (and
+   the optional fifth, `lama_fp32.onnx`, if you want the object eraser):
 
    | File | Download |
    | --- | --- |
@@ -237,6 +300,7 @@ You need Node.js (LTS), Rust, and on Windows the Microsoft C++ Build Tools
    | `model_fp16.onnx` | https://huggingface.co/onnx-community/BiRefNet-ONNX/resolve/main/onnx/model_fp16.onnx |
    | `isnet-general-use.onnx` | https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx |
    | `u2netp.onnx` | https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx |
+   | `lama_fp32.onnx` (optional, object eraser) | https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx |
 
 2. Install dependencies: `npm install`
 3. Run in development: `npm run tauri dev` (the first build takes a while)
@@ -277,7 +341,7 @@ The macOS and Linux builds are new and have had less testing than Windows.
 `.github/workflows/build.yml` builds Windows, macOS and Linux installers on
 GitHub's servers. Run it from the Actions tab (**Build installers > Run
 workflow**) and download the installers from the run page, or push a tag such
-as `v2.2.0` to get a draft Release with all three attached.
+as `v2.3.0` to get a draft Release with all three attached.
 
 ## License
 

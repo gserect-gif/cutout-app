@@ -30,6 +30,10 @@ const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/gserect-gif/cutout-app/r
 /// The four bundled models, by the key the frontend uses.
 const BUNDLED_KEYS: [&str; 4] = ["fast", "balanced", "best", "best-plus"];
 
+/// The object-eraser model has its own key. It is downloaded the same way as
+/// the cutout models (and listed with them in Settings > Models).
+pub const ERASER_KEY: &str = "eraser";
+
 /// Set when the user clicks Cancel on a running download.
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
@@ -54,11 +58,16 @@ fn downloaded_dir(app: &tauri::AppHandle) -> Result<PathBuf, AppError> {
         .map_err(|e| AppError::Io(format!("couldn't resolve app data directory: {e}")))
 }
 
+/// Where a downloaded file with this name would be, if it exists.
+pub fn downloaded_file(app: &tauri::AppHandle, filename: &str) -> Option<PathBuf> {
+    let path = downloaded_dir(app).ok()?.join(filename);
+    path.exists().then_some(path)
+}
+
 /// Where a downloaded copy of a bundled model would be, if it exists. Used by
 /// `resolve_model_path` in lib.rs after the installer's own copy.
 pub fn downloaded_path(app: &tauri::AppHandle, model: ModelId) -> Option<PathBuf> {
-    let path = downloaded_dir(app).ok()?.join(model.filename());
-    path.exists().then_some(path)
+    downloaded_file(app, model.filename())
 }
 
 /// One bundled model, as the Settings screen shows it.
@@ -74,7 +83,7 @@ pub struct BundledModelStatus {
 
 #[tauri::command]
 pub fn bundled_models_status(app: tauri::AppHandle) -> Vec<BundledModelStatus> {
-    BUNDLED_KEYS
+    let mut list: Vec<BundledModelStatus> = BUNDLED_KEYS
         .iter()
         .filter_map(|key| {
             let id = ModelId::from_key(key)?;
@@ -86,7 +95,13 @@ pub fn bundled_models_status(app: tauri::AppHandle) -> Vec<BundledModelStatus> {
                 downloaded,
             })
         })
-        .collect()
+        .collect();
+    list.push(BundledModelStatus {
+        key: ERASER_KEY.to_string(),
+        installed: crate::resolve_eraser_path(&app).exists(),
+        downloaded: downloaded_file(&app, crate::eraser::ERASER_FILE).is_some(),
+    });
+    list
 }
 
 #[derive(Serialize, Clone)]
@@ -164,7 +179,7 @@ fn read_manifest_entry(tag: &str, key: &str) -> Result<(String, u64, String), Ap
     }
 }
 
-fn download_blocking(app: &tauri::AppHandle, key: &str, model: ModelId) -> Result<(), AppError> {
+fn download_blocking(app: &tauri::AppHandle, key: &str, filename: &str) -> Result<(), AppError> {
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     emit(app, key, "starting", 0, 0);
 
@@ -175,8 +190,8 @@ fn download_blocking(app: &tauri::AppHandle, key: &str, model: ModelId) -> Resul
 
     let dir = downloaded_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| AppError::Io(e.to_string()))?;
-    let final_path = dir.join(model.filename());
-    let part_path = dir.join(format!("{}.part", model.filename()));
+    let final_path = dir.join(filename);
+    let part_path = dir.join(format!("{filename}.part"));
 
     let url = format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{asset}");
     let mut response = http_agent()
@@ -251,13 +266,24 @@ fn download_blocking(app: &tauri::AppHandle, key: &str, model: ModelId) -> Resul
     Ok(())
 }
 
-/// Downloads one of the bundled models (key "balanced", "best" or "best-plus").
+/// The file name a model key is stored under, for the four cutout models and
+/// the object eraser.
+fn filename_for_key(key: &str) -> Result<&'static str, AppError> {
+    if key == ERASER_KEY {
+        return Ok(crate::eraser::ERASER_FILE);
+    }
+    ModelId::from_key(key)
+        .filter(|_| BUNDLED_KEYS.contains(&key))
+        .map(|model| model.filename())
+        .ok_or_else(|| AppError::Io("Unknown model.".into()))
+}
+
+/// Downloads one of the bundled models (key "balanced", "best" or "best-plus")
+/// or the object eraser (key "eraser").
 /// Progress arrives as `model-download-progress` events.
 #[tauri::command]
 pub async fn download_model(app: tauri::AppHandle, key: String) -> Result<(), AppError> {
-    let model = ModelId::from_key(&key)
-        .filter(|_| BUNDLED_KEYS.contains(&key.as_str()))
-        .ok_or_else(|| AppError::Io("Unknown model.".into()))?;
+    let filename = filename_for_key(&key)?;
 
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err(AppError::Io("Another model is already downloading.".into()));
@@ -266,7 +292,7 @@ pub async fn download_model(app: tauri::AppHandle, key: String) -> Result<(), Ap
 
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = BusyGuard;
-        download_blocking(&app, &key, model)
+        download_blocking(&app, &key, filename)
     })
     .await
     .map_err(|e| {
@@ -285,10 +311,8 @@ pub fn cancel_model_download() {
 /// came with the installer are not touched.
 #[tauri::command]
 pub fn delete_downloaded_model(app: tauri::AppHandle, key: String) -> Result<(), AppError> {
-    let model = ModelId::from_key(&key)
-        .filter(|_| BUNDLED_KEYS.contains(&key.as_str()))
-        .ok_or_else(|| AppError::Io("Unknown model.".into()))?;
-    if let Some(path) = downloaded_path(&app, model) {
+    let filename = filename_for_key(&key)?;
+    if let Some(path) = downloaded_file(&app, filename) {
         inference::forget_model(&path);
         std::fs::remove_file(&path).map_err(|e| AppError::Io(e.to_string()))?;
     }

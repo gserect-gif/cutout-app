@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Cutout</title>
     <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/extras.css" />
   </head>
   <body>
     <!-- Optional background picture of a custom theme (see themes in main.ts). -->
@@ -112,10 +113,28 @@
           <p class="settings-hint" style="margin: 0">Auto (recommended) uses your graphics card only when it is a dedicated one. Graphics built into the processor are usually slower than the CPU for Cutout, so Auto leaves them off. On and Off override that. If the GPU doesn't work for a model, Cutout switches to the CPU by itself. A change applies to the next cutout.</p>
           <p id="gpuExperimentalNote" class="settings-hint hidden" style="margin: 0">On Linux, GPU acceleration is experimental. Auto always uses the CPU here; switch On to try it (it needs working Vulkan graphics drivers). Please tell us on Discord how it goes.</p>
         </div>
+        <div class="settings-section">
+          <span class="settings-section-title">Memory and speed</span>
+          <span class="settings-label">Low-memory mode</span>
+          <div class="theme-toggle" id="lowMemToggle">
+            <button class="theme-option" data-lowmem="auto">Auto</button>
+            <button class="theme-option" data-lowmem="on">On</button>
+            <button class="theme-option" data-lowmem="off">Off</button>
+          </div>
+          <p class="settings-hint" id="lowMemStatusText" style="margin: 0"></p>
+          <span class="settings-label">Processing resolution</span>
+          <div class="theme-toggle" id="resToggle">
+            <button class="theme-option" data-res="auto">Auto</button>
+            <button class="theme-option" data-res="full">Full</button>
+            <button class="theme-option" data-res="reduced">Reduced</button>
+          </div>
+          <p class="settings-hint" id="resStatusText" style="margin: 0"></p>
+          <p class="settings-hint" style="margin: 0">Low-memory mode is for PCs with little RAM. Auto turns it on below about 10 GB. It starts on the lighter Balanced model, marks the models that use a lot of memory, frees the model after a minute without use, and runs the AI at a reduced resolution. Reduced runs the AI at about 75% of a model's own size: less memory and faster, but very fine detail such as hair can come out a little rougher. A model that can't run at the smaller size uses its own size. While a cutout is being made, Cutout also runs at a lower priority on Windows, so the rest of your PC stays responsive. Changes apply to the next cutout.</p>
+        </div>
         <div id="modelsSection" class="settings-section hidden">
           <span class="settings-section-title">Models</span>
           <div id="modelDownloadList" class="custom-model-list"></div>
-          <p class="settings-hint" style="margin: 0">The Lite installer only includes the Fast model. Downloads come from this version's GitHub release and are checked before they are used. Cutout only goes online when you click Download (and for Check for updates). Your images never leave this computer.</p>
+          <p class="settings-hint" style="margin: 0">The Lite installer only includes the Fast model, and the object eraser model is a download too. Downloads come from this version's GitHub release and are checked before they are used. Cutout only goes online when you click Download (and for Check for updates). Your images never leave this computer.</p>
         </div>
         <div class="settings-section">
           <span class="settings-section-title">Updates</span>
@@ -177,7 +196,24 @@
           </div>
         </div>
 
+        <div id="batchTools" class="batch-tools hidden">
+          <div class="theme-toggle" id="batchViewToggle">
+            <button class="theme-option active" data-view="list">List</button>
+            <button class="theme-option" data-view="sheet">Contact sheet</button>
+          </div>
+          <div id="sheetOptions" class="batch-tools-group hidden">
+            <div class="theme-toggle" id="sheetBgToggle">
+              <button class="theme-option active" data-sheetbg="checker">Checkerboard</button>
+              <button class="theme-option" data-sheetbg="light">Light</button>
+              <button class="theme-option" data-sheetbg="dark">Dark</button>
+            </div>
+            <span id="sheetFlagCount" class="batch-flag-count"></span>
+            <button id="sheetFixBtn" class="btn btn-primary btn-small" disabled title="Open the flagged images one after another in the touch-up brush">Touch up flagged</button>
+          </div>
+        </div>
+
         <div class="batch-list" id="batchList"></div>
+        <div id="batchSheet" class="batch-sheet hidden"></div>
 
         <div class="workspace-footer">
           <span id="batchStatusText" class="status-text"></span>
@@ -212,6 +248,7 @@
             <span class="pane-label">Original</span>
             <div class="pane-frame zoomable" id="originalFrame">
               <img id="originalImg" alt="Original image" draggable="false" />
+              <canvas id="eraseCanvas" class="touchup-canvas hidden"></canvas>
             </div>
           </div>
 
@@ -254,9 +291,22 @@
           <button id="touchupDoneBtn" class="btn btn-primary btn-small">Done</button>
         </div>
 
+        <div id="eraseBar" class="touchup-bar hidden">
+          <label class="touchup-size">
+            <span>Size</span>
+            <input type="range" id="eraseBrushSize" class="edge-slider" min="6" max="160" value="40" aria-label="Brush size" />
+          </label>
+          <button id="eraseUndoBtn" class="btn btn-ghost btn-small" disabled>Undo</button>
+          <button id="eraseApplyBtn" class="btn btn-primary btn-small" disabled>Erase it</button>
+          <span class="touchup-hint">Paint over what you want gone in the Original, then press Erase it. You can erase more than once. Keys: [ ] size, Ctrl+Z undo.</span>
+          <button id="eraseDoneBtn" class="btn btn-ghost btn-small">Done</button>
+        </div>
+
         <div class="workspace-footer">
           <span id="statusText" class="status-text"></span>
           <div class="footer-actions">
+            <button id="eraseBtn" class="btn btn-ghost" title="Paint over something in the photo to remove it and fill the gap">Erase object</button>
+            <button id="savePhotoBtn" class="btn btn-ghost hidden" title="Save the photo with the erased parts, as it is (no background removal)">Save photo</button>
             <button id="compareBtn" class="btn btn-ghost" disabled title="Slide between the original and the cutout">Compare</button>
             <button id="touchupBtn" class="btn btn-ghost" disabled title="Fix mistakes with a brush">Touch up</button>
             <button id="copyBtn" class="btn btn-ghost" disabled title="Copy the cutout to the clipboard">Copy</button>
@@ -292,6 +342,11 @@
           <button class="theme-option" data-format="jpg">JPG</button>
           <button class="theme-option" data-format="webp">WebP</button>
         </div>
+      </div>
+      <div class="export-section">
+        <span class="settings-section-title">File name</span>
+        <input id="fileNameTemplate" class="text-input" type="text" maxlength="80" placeholder="{name}-cutout" aria-label="File name pattern" />
+        <p class="settings-hint">Use {name} for the original file name and {n} for the number in a batch. The extension is added for you. Saved with presets.</p>
       </div>
       <div class="export-section">
         <span class="settings-section-title">Background</span>
