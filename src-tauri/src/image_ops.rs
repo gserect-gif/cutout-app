@@ -374,6 +374,8 @@ fn add_shadow(img: &mut RgbaImage, strength: u8) {
 pub struct Effects {
     /// Edge hardness, -100 (sharper) to 100 (softer). 0 = unchanged.
     pub edge: i32,
+    /// Hair and fur refinement strength, 0 (off) to 100.
+    pub hair: u8,
     /// -100 (shrink the cutout) to 100 (grow it). 0 = unchanged.
     pub grow: i32,
     /// Color defringe strength, 0 (off) to 100.
@@ -425,6 +427,7 @@ impl Effects {
     /// True when nothing here changes the cutout.
     pub fn is_default(&self) -> bool {
         self.edge == 0
+            && self.hair == 0
             && self.grow == 0
             && self.defringe == 0
             && self.canvas().is_none()
@@ -828,6 +831,93 @@ pub fn flatten_over_blur(rgba: &RgbaImage, original: &DynamicImage, fx: &Effects
     composite_over(rgba, &make_blur_backdrop(original, fx, w, h))
 }
 
+/// Mean over a (2r+1) square, using running sums so the cost doesn't grow with r.
+fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let pass = |src: &[f32], out: &mut [f32], lines: usize, len: usize, step: usize, stride: usize| {
+        for line in 0..lines {
+            let at = |i: usize| src[line * stride + i * step];
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for i in 0..=r.min(len - 1) {
+                sum += at(i);
+                count += 1;
+            }
+            for i in 0..len {
+                out[line * stride + i * step] = sum / count as f32;
+                if i + r + 1 < len {
+                    sum += at(i + r + 1);
+                    count += 1;
+                }
+                if i >= r {
+                    sum -= at(i - r);
+                    count -= 1;
+                }
+            }
+        }
+    };
+    let mut horizontal = vec![0.0; w * h];
+    pass(src, &mut horizontal, h, w, 1, w);
+    let mut out = vec![0.0; w * h];
+    pass(&horizontal, &mut out, w, h, w, 1);
+    out
+}
+
+/// Makes soft edges such as hair and fur follow the photo's own detail, using a
+/// guided filter (computed at reduced size to save memory). Only pixels near an
+/// edge change; solid and empty areas are left alone. The result file keeps the
+/// original colors even where transparent, so they can guide the mask.
+pub fn refine_hair(img: &mut RgbaImage, strength: u8) {
+    if strength == 0 {
+        return;
+    }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 8 || h < 8 {
+        return;
+    }
+    let luma = |p: &image::Rgba<u8>| {
+        (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0
+    };
+    let s = (w.max(h) / 1000).max(1);
+    let (sw, sh) = (w / s, h / s);
+    let mut guide = vec![0.0f32; sw * sh];
+    let mut mask = vec![0.0f32; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let px = img.get_pixel((x * s) as u32, (y * s) as u32);
+            guide[y * sw + x] = luma(px);
+            mask[y * sw + x] = px[3] as f32 / 255.0;
+        }
+    }
+    let r = (sw.max(sh) / 100).max(3);
+    let mean_i = box_mean(&guide, sw, sh, r);
+    let mean_p = box_mean(&mask, sw, sh, r);
+    let ii: Vec<f32> = guide.iter().map(|i| i * i).collect();
+    let ip: Vec<f32> = guide.iter().zip(&mask).map(|(i, p)| i * p).collect();
+    let mean_ii = box_mean(&ii, sw, sh, r);
+    let mean_ip = box_mean(&ip, sw, sh, r);
+    let mut a = vec![0.0f32; sw * sh];
+    let mut b = vec![0.0f32; sw * sh];
+    for k in 0..sw * sh {
+        let var = mean_ii[k] - mean_i[k] * mean_i[k];
+        a[k] = (mean_ip[k] - mean_i[k] * mean_p[k]) / (var + 0.0005);
+        b[k] = mean_p[k] - a[k] * mean_i[k];
+    }
+    let a = box_mean(&a, sw, sh, r);
+    let b = box_mean(&b, sw, sh, r);
+    let amount = strength.min(100) as f32 / 100.0;
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let k = (y as usize / s).min(sh - 1) * sw + (x as usize / s).min(sw - 1);
+        if mean_p[k] < 0.02 || mean_p[k] > 0.98 {
+            continue;
+        }
+        let refined = (a[k] * luma(px) + b[k]).clamp(0.0, 1.0);
+        // Push faint haze away so the background doesn't glow through.
+        let refined = ((refined - 0.08) / 0.84).clamp(0.0, 1.0);
+        let old = px[3] as f32 / 255.0;
+        px[3] = ((old + (refined - old) * amount) * 255.0).round() as u8;
+    }
+}
+
 /// Applies every look-changing setting to a cutout, in the one order used by
 /// previews, exports and copy-to-clipboard so they always agree: flip and
 /// rotate, edge position (shrink/grow), edge softness, color defringe, color
@@ -836,6 +926,7 @@ pub fn flatten_over_blur(rgba: &RgbaImage, original: &DynamicImage, fx: &Effects
 pub fn shape_cutout(rgba: RgbaImage, fx: &Effects) -> RgbaImage {
     let mut rgba = orient_rgba(rgba, fx);
     adjust_edge_position(&mut rgba, fx.grow);
+    refine_hair(&mut rgba, fx.hair);
     refine_edges(&mut rgba, fx.edge);
     defringe(&mut rgba, fx.defringe);
     adjust_colors(&mut rgba, fx.brightness, fx.contrast, fx.saturation);
@@ -1026,6 +1117,26 @@ pub fn encode_cutout(result_path: &str, render: &ExportRender) -> Result<Vec<u8>
     };
     encoded.map_err(|e| AppError::EncodeFailed(e.to_string()))?;
     Ok(buf)
+}
+
+/// Writes just the cutout's mask as a grayscale PNG: white is kept, black is
+/// removed. Uses the same shaping as a normal export so the two line up.
+pub fn export_mask(result_path: &str, dest: &Path, fx: &Effects) -> Result<(), AppError> {
+    let source = image::open(result_path)
+        .map_err(|e| AppError::DecodeFailed(format!("result image: {e}")))?
+        .to_rgba8();
+    // Shadow and outline are decoration, not part of the subject's mask.
+    let mut fx = fx.clone();
+    fx.shadow = 0;
+    fx.outline = 0;
+    let rgba = shape_cutout(source, &fx);
+    let (w, h) = rgba.dimensions();
+    let mask: Vec<u8> = rgba.pixels().map(|p| p[3]).collect();
+    let mut buf: Vec<u8> = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(&mask, w, h, ExtendedColorType::L8)
+        .map_err(|e| AppError::EncodeFailed(e.to_string()))?;
+    std::fs::write(dest, &buf).map_err(|e| AppError::Io(e.to_string()))
 }
 
 /// Apply a per-pixel alpha mask (0.0-1.0, row-major, same dimensions as

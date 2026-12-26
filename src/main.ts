@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { initStudio, rememberRecent } from "./studio";
+import { showSettingsTab } from "./ui";
 
 // ---------- Types mirrored from the Rust backend ----------
 
@@ -113,6 +115,7 @@ let currentImageHeight = 0;
 let currentResultPath: string | null = null;
 let currentSourceName: string | null = null; // the user's own photo, which names the exported files
 let isProcessing = false;
+let picking = false; // "Pick subject" is waiting for a click
 
 // Remembers the folder the user last exported to, within this session, so
 // repeated exports default to the same place instead of always opening
@@ -194,6 +197,7 @@ function expandFileTemplate(template: string, name: string, n: number, total: nu
 }
 
 function resetWorkspace() {
+  closeBatchView();
   resetZoomIfReady();
   exportPopover.classList.add("hidden");
   currentImagePath = null;
@@ -315,6 +319,8 @@ async function loadImageFromPath(path: string) {
 
     dropzone.classList.add("hidden");
     workspace.classList.remove("hidden");
+    rememberRecent(info.path);
+    if (batchView && batchView.sourcePath !== path) closeBatchView();
   } catch (err) {
     console.error("load_image failed:", err);
     showToast(readableError(err), true);
@@ -691,6 +697,10 @@ fileInput.addEventListener("change", () => {
 // ---------- New image ----------
 
 imageBackBtn.addEventListener("click", () => {
+  if (batchView && !batchTouchup) {
+    void leaveBatchView();
+    return;
+  }
   // While touching up batch images from the contact sheet, Back returns to the batch.
   if (batchTouchup) {
     batchTouchup.queue = [];
@@ -783,6 +793,7 @@ interface ExportOptions {
   bgMode: BackgroundMode;
   color: string; // always "#rrggbb", lowercase
   bgImagePath: string | null; // picture to put behind the cutout (Image mode)
+  hair: number; // hair and fur refinement, 0 (off) to 100
   edge: number; // -100 (sharper) to 100 (softer), 0 = as the AI made it
   size: string; // key of a SIZE_PRESETS entry; "original" keeps the photo's own size
   shadow: number; // drop shadow strength, 0 (off) to 100
@@ -989,6 +1000,7 @@ function loadExportOptions(): ExportOptions {
     bgMode: "transparent",
     color: "#ffffff",
     bgImagePath: null,
+    hair: 0,
     edge: 0,
     size: "original",
     shadow: 0,
@@ -1030,6 +1042,7 @@ function loadExportOptions(): ExportOptions {
           : "transparent",
       color: normalizeHex(parsed.color) ?? fallback.color,
       bgImagePath: typeof parsed.bgImagePath === "string" && parsed.bgImagePath ? parsed.bgImagePath : null,
+      hair: clampInt(parsed.hair, 0, 100, 0),
       edge: typeof parsed.edge === "number" ? Math.max(-100, Math.min(100, Math.round(parsed.edge))) : 0,
       size: SIZE_PRESETS.some((p) => p.key === parsed.size) ? parsed.size : "original",
       shadow: typeof parsed.shadow === "number" ? Math.max(0, Math.min(100, Math.round(parsed.shadow))) : 0,
@@ -1090,6 +1103,7 @@ function effectParams() {
   return {
     effects: {
       edge: exportOptions.edge,
+      hair: exportOptions.hair,
       grow: exportOptions.grow,
       defringe: exportOptions.defringe,
       canvasWidth,
@@ -1126,6 +1140,7 @@ function hasResultEffects(): boolean {
   const e = effectParams().effects;
   return (
     e.edge !== 0 ||
+    e.hair !== 0 ||
     e.grow !== 0 ||
     e.defringe !== 0 ||
     e.canvasWidth !== null ||
@@ -1176,6 +1191,7 @@ function renderColorPicker(updateHexField: boolean) {
 
 /** Refreshes everything that depends on the export options. */
 function updateExportUi(updateHexField = true) {
+  (document.getElementById("hairSlider") as HTMLInputElement).value = String(exportOptions.hair);
   for (const btn of formatToggle.querySelectorAll<HTMLButtonElement>(".theme-option")) {
     btn.classList.toggle("active", btn.dataset.format === exportOptions.format);
   }
@@ -1917,10 +1933,7 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>(".export-options-
   });
 }
 
-document.addEventListener("click", (e) => {
-  if (exportPopover.classList.contains("hidden")) return;
-  if (!exportPopover.contains(e.target as Node)) exportPopover.classList.add("hidden");
-});
+
 
 // ---------- Touch-up brush ----------
 
@@ -1955,6 +1968,7 @@ function setResultActionsEnabled(enabled: boolean) {
   dragBtn.disabled = !enabled;
   touchupBtn.disabled = !enabled;
   compareBtn.disabled = !enabled;
+  setExtraToolsEnabled(enabled);
   if (!enabled) {
     setCompare(false);
     if (touchupActive) endTouchup();
@@ -2262,10 +2276,14 @@ touchupBtn.addEventListener("click", () => {
 
 touchupDoneBtn.addEventListener("click", () => void finishTouchup());
 
-window.addEventListener("resize", () => {
+// The previews change size with the window, the edit panel and the bars around
+// them, so the brush layers follow the frames rather than the window.
+const brushFrames = new ResizeObserver(() => {
   if (touchupActive) positionTouchupCanvas();
   if (eraseActive) positionEraseCanvas();
 });
+brushFrames.observe(document.getElementById("originalFrame")!);
+brushFrames.observe(document.getElementById("resultFrame")!);
 
 // ---------- Copy to clipboard ----------
 
@@ -2451,6 +2469,86 @@ exportBtn.addEventListener("click", async () => {
   }
 });
 
+// ---------- Mask and multi-size export ----------
+
+const multiSizeList = document.getElementById("multiSizeList") as HTMLDivElement;
+const exportSizesBtn = document.getElementById("exportSizesBtn") as HTMLButtonElement;
+const exportMaskBtn = document.getElementById("exportMaskBtn") as HTMLButtonElement;
+
+for (const preset of SIZE_PRESETS) {
+  if (preset.w <= 0 || preset.h <= 0) continue;
+  const label = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.value = `${preset.w}x${preset.h}`;
+  label.append(box, ` ${preset.w} \u00d7 ${preset.h}`);
+  multiSizeList.appendChild(label);
+}
+
+/** Runs one of the extra exports with the same busy guard as a normal export. */
+async function runExtraExport(work: () => Promise<string | null>) {
+  if (!currentResultPath || !currentImagePath || isProcessing) {
+    showToast("Remove the background of a single image first.", true);
+    return;
+  }
+  isProcessing = true;
+  removeBgBtn.disabled = true;
+  try {
+    const done = await work();
+    if (done) {
+      setStatus(done, "success");
+      showToast(done);
+    }
+  } catch (err) {
+    console.error("extra export failed:", err);
+    showToast(readableError(err), true);
+    setStatus("Export failed.", "error");
+  } finally {
+    isProcessing = false;
+    removeBgBtn.disabled = false;
+  }
+}
+
+exportSizesBtn.addEventListener("click", () =>
+  runExtraExport(async () => {
+    const sizes = Array.from(multiSizeList.querySelectorAll<HTMLInputElement>("input:checked")).map((box) =>
+      box.value.split("x").map(Number),
+    );
+    if (sizes.length === 0) {
+      showToast("Tick at least one size.", true);
+      return null;
+    }
+    const folder = await open({ directory: true, defaultPath: lastExportDir ?? undefined });
+    if (typeof folder !== "string") return null;
+    lastExportDir = folder;
+    const count = await invoke<number>("export_sizes", {
+      originalPath: currentImagePath,
+      resultPath: currentResultPath,
+      folder,
+      stem: expandFileTemplate(exportOptions.fileName, sourceStem(), 1, 1),
+      sizes,
+      format: exportOptions.format,
+      background: effectiveBackground(),
+      backgroundImage: effectiveBackgroundImage(),
+      ...effectParams(),
+    });
+    return `Saved ${count} size${count === 1 ? "" : "s"} to ${folder}`;
+  }),
+);
+
+exportMaskBtn.addEventListener("click", () =>
+  runExtraExport(async () => {
+    const name = `${sourceStem()}-mask.png`;
+    const destination = await save({
+      defaultPath: lastExportDir ? `${lastExportDir}/${name}` : name,
+      filters: [{ name: "PNG image", extensions: ["png"] }],
+    });
+    if (!destination) return null;
+    await invoke("export_mask", { resultPath: currentResultPath, destination, ...effectParams() });
+    return `Mask saved to ${destination}`;
+  }),
+);
+
 // ---------- Clipboard paste ----------
 
 window.addEventListener("paste", async (e) => {
@@ -2612,8 +2710,8 @@ interface ThemeDef {
 }
 
 const THEME_BASE_COLORS: Record<ThemeBase, Pick<ThemeDef, "accent" | "background" | "panel" | "text">> = {
-  dark: { accent: "#6c8cff", background: "#0f1115", panel: "#15181f", text: "#eef0f4" },
-  light: { accent: "#4f6fe0", background: "#f5f6f8", panel: "#ffffff", text: "#1a1d24" },
+  dark: { accent: "#e09a4f", background: "#111110", panel: "#191918", text: "#ededea" },
+  light: { accent: "#a95d18", background: "#f3f3f1", panel: "#ffffff", text: "#1c1c1a" },
 };
 
 function builtinTheme(name: string, base: ThemeBase, accent: string, background: string, panel: string, text: string): ThemeDef {
@@ -3623,6 +3721,7 @@ listen<ModelDownloadProgress>("model-download-progress", (event) => {
 
 /** Opens Settings and scrolls to the Models section (the "More models..." entry in the picker). */
 function openSettingsAtModels() {
+  showSettingsTab("Models");
   settingsOverlay.classList.remove("hidden");
   void refreshGpuStatus();
   void refreshModelDownloads(false);
@@ -3708,6 +3807,16 @@ function renderSheet() {
     cell.append(thumb, badge, name);
     cell.addEventListener("click", () => toggleFlag(item.sourcePath));
     cell.addEventListener("dblclick", () => void startBatchTouchup([item]));
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "btn btn-ghost btn-small sheet-open";
+    open.textContent = "Open";
+    open.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void openBatchView(item);
+    });
+    open.addEventListener("dblclick", (e) => e.stopPropagation());
+    cell.appendChild(open);
     batchSheet.appendChild(cell);
   }
 }
@@ -4310,3 +4419,377 @@ void refreshModelDownloads(false);
 invoke("set_gpu_mode", { mode: gpuMode })
   .then(() => refreshGpuStatus())
   .catch((err) => console.warn("set_gpu_mode failed:", err));
+
+// ---------- 2.4.0: hair, passport, pick subject, two models, watch folder, right-click ----------
+
+// A function declaration, so it also works for code that runs earlier in this file.
+function byId<T extends HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+
+function setExtraToolsEnabled(enabled: boolean) {
+  byId<HTMLButtonElement>("pickBtn").disabled = !enabled;
+  byId<HTMLButtonElement>("modelCompareBtn").disabled = !enabled;
+  if (!enabled) setPicking(false);
+}
+
+byId<HTMLInputElement>("hairSlider").addEventListener("input", (e) => {
+  exportOptions.hair = Number((e.target as HTMLInputElement).value);
+  saveExportOptions();
+  scheduleResultPreview();
+});
+
+function applyPassport(w: number, h: number) {
+  Object.assign(exportOptions, {
+    size: "custom",
+    customW: w,
+    customH: h,
+    bgMode: "color",
+    color: "#ffffff",
+    format: "jpg",
+    shadow: 0,
+    outline: 0,
+  });
+  hsv = hexToHsv(exportOptions.color);
+  saveExportOptions();
+  updateExportUi();
+  scheduleResultPreview();
+}
+byId("passport35Btn").addEventListener("click", () => applyPassport(413, 531));
+byId("passport2x2Btn").addEventListener("click", () => applyPassport(600, 600));
+
+/** Makes `path` the current result, as after a touch-up. */
+async function adoptResult(path: string) {
+  currentResultPath = path;
+  await showResultFile(path);
+  if (hasResultEffects()) await refreshResultPreview();
+}
+
+function setPicking(on: boolean) {
+  picking = on;
+  byId("pickBtn").classList.toggle("active-tool", on);
+  resultImg.classList.toggle("picking", on);
+}
+
+byId("pickBtn").addEventListener("click", async () => {
+  if (picking) {
+    setPicking(false);
+    setStatus("");
+    return;
+  }
+  if (!currentResultPath || touchupActive || eraseActive) return;
+  setCompare(false);
+  setPicking(true);
+  // Show the unshaped result so a click maps straight to its pixels.
+  await showResultFile(currentResultPath);
+  setStatus("Click the subject you want to keep.");
+});
+
+resultImg.addEventListener("click", async (e) => {
+  if (!picking || !currentResultPath) return;
+  const rect = resultImg.getBoundingClientRect();
+  // The picture is letterboxed inside its element (object-fit: contain).
+  const scale = Math.min(rect.width / resultImg.naturalWidth, rect.height / resultImg.naturalHeight);
+  const x = (e.clientX - rect.left - (rect.width - resultImg.naturalWidth * scale) / 2) / scale;
+  const y = (e.clientY - rect.top - (rect.height - resultImg.naturalHeight * scale) / 2) / scale;
+  if (x < 0 || y < 0 || x >= resultImg.naturalWidth || y >= resultImg.naturalHeight) return;
+  try {
+    const path = await invoke<string>("keep_region", {
+      resultPath: currentResultPath,
+      x: Math.floor(x),
+      y: Math.floor(y),
+    });
+    setPicking(false);
+    await adoptResult(path);
+    setStatus("Kept the subject you picked. Remove Background again to start over.", "success");
+  } catch (err) {
+    showToast(readableError(err), true);
+  }
+});
+
+// ----- Two models side by side -----
+
+const compareModal = byId("compareModal");
+const compareModelSelect = byId<HTMLSelectElement>("compareModelSelect");
+const compareRunBtn = byId<HTMLButtonElement>("compareRunBtn");
+const compareUseBtn = byId<HTMLButtonElement>("compareUseBtn");
+let compareOtherPath: string | null = null;
+let compareForImage: string | null = null;
+
+byId("modelCompareBtn").addEventListener("click", () => {
+  if (!currentResultPath) return;
+  compareModelSelect.innerHTML = modelSelect.innerHTML;
+  const other = Array.from(compareModelSelect.options).find((o) => o.value !== modelSelect.value && !o.disabled);
+  if (other) compareModelSelect.value = other.value;
+  byId<HTMLImageElement>("compareA").src = `${convertFileSrc(currentResultPath)}?t=${Date.now()}`;
+  byId<HTMLImageElement>("compareB").removeAttribute("src");
+  byId("compareBLabel").textContent = "Press Run";
+  compareOtherPath = null;
+  compareUseBtn.disabled = true;
+  compareModal.classList.remove("hidden");
+});
+
+byId("compareCloseBtn").addEventListener("click", () => compareModal.classList.add("hidden"));
+
+compareRunBtn.addEventListener("click", async () => {
+  if (!currentImagePath || isProcessing) return;
+  const label = byId("compareBLabel");
+  warnIfHeavyModel(compareModelSelect.value);
+  isProcessing = true;
+  compareRunBtn.disabled = true;
+  compareUseBtn.disabled = true;
+  label.textContent = "Working\u2026";
+  compareForImage = currentImagePath;
+  try {
+    // The batch command writes a separate file, so the current result is kept.
+    const [item] = await invoke<BatchItemResult[]>("remove_background_batch", {
+      paths: [currentImagePath],
+      model: compareModelSelect.value || null,
+    });
+    const done = item as unknown as { resultPath?: string; elapsedMs?: number; error?: string } | undefined;
+    if (!done?.resultPath) throw done?.error ?? "Cancelled.";
+    compareOtherPath = done.resultPath;
+    byId<HTMLImageElement>("compareB").src = `${convertFileSrc(done.resultPath)}?t=${Date.now()}`;
+    const name = compareModelSelect.selectedOptions[0]?.textContent ?? "Other model";
+    label.textContent = `${name} \u00b7 ${((done.elapsedMs ?? 0) / 1000).toFixed(1)}s`;
+    compareUseBtn.disabled = false;
+  } catch (err) {
+    label.textContent = readableError(err);
+  } finally {
+    isProcessing = false;
+    compareRunBtn.disabled = false;
+  }
+});
+
+compareUseBtn.addEventListener("click", async () => {
+  if (!compareOtherPath || compareForImage !== currentImagePath) return;
+  compareModal.classList.add("hidden");
+  await adoptResult(compareOtherPath);
+  setStatus("Using the other model's result.", "success");
+});
+
+// ----- Watch folder -----
+
+let watchIn: string | null = null;
+let watchOut: string | null = null;
+let watchTimer: number | undefined;
+let watchBusy = false;
+const watchDone = new Set<string>();
+const watchPending = new Set<string>();
+const watchTries = new Map<string, number>();
+
+const watchStatus = (text: string) => (byId("watchStatus").textContent = text);
+const normalDir = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase() + "/";
+
+async function watchTick() {
+  if (watchBusy || isProcessing || isBatchProcessing || !watchIn || !watchOut) return;
+  watchBusy = true;
+  try {
+    const found = await invoke<string[]>("scan_folder_for_images", { folderPath: watchIn });
+    for (const path of found) {
+      if (watchTimer === undefined) break;
+      if (watchDone.has(path)) continue;
+      // Wait one more round so a file that is still being copied can finish.
+      if (!watchPending.has(path)) {
+        watchPending.add(path);
+        continue;
+      }
+      isProcessing = true;
+      try {
+        watchStatus(`Working on ${fileNameOf(path)}\u2026`);
+        const [item] = await invoke<BatchItemResult[]>("remove_background_batch", {
+          paths: [path],
+          model: modelSelect.value || null,
+        });
+        const done = item as unknown as { resultPath?: string; error?: string } | undefined;
+        if (!done?.resultPath) throw done?.error ?? "Cancelled.";
+        const failures = await invoke<string[]>("export_batch", {
+          items: [{ sourcePath: path, resultPath: done.resultPath }],
+          destinationDir: watchOut,
+          format: exportOptions.format,
+          background: effectiveBackground(),
+          backgroundImage: effectiveBackgroundImage(),
+          filenameTemplate: exportOptions.fileName,
+          ...effectParams(),
+        });
+        if (failures.length > 0) throw failures[0];
+        watchDone.add(path);
+        watchStatus(`Saved ${fileNameOf(path)}. Waiting for new pictures.`);
+      } catch (err) {
+        const tries = (watchTries.get(path) ?? 0) + 1;
+        watchTries.set(path, tries);
+        if (tries >= 3) watchDone.add(path);
+        watchStatus(`${fileNameOf(path)}: ${readableError(err)}`);
+      } finally {
+        isProcessing = false;
+      }
+    }
+  } catch (err) {
+    watchStatus(readableError(err));
+  } finally {
+    watchBusy = false;
+  }
+}
+
+function stopWatching() {
+  window.clearInterval(watchTimer);
+  watchTimer = undefined;
+  byId("watchToggleBtn").textContent = "Start watching";
+  byId("watchOpenBtn").textContent = "Watch a folder";
+  watchStatus("Stopped.");
+}
+
+byId("watchOpenBtn").addEventListener("click", () => byId("watchModal").classList.remove("hidden"));
+byId("watchCloseBtn").addEventListener("click", () => byId("watchModal").classList.add("hidden"));
+
+for (const [button, label, isInput] of [
+  ["watchInBtn", "watchInName", true],
+  ["watchOutBtn", "watchOutName", false],
+] as const) {
+  byId(button).addEventListener("click", async () => {
+    const folder = await open({ directory: true, multiple: false });
+    if (typeof folder !== "string") return;
+    stopWatching();
+    if (isInput) watchIn = folder;
+    else watchOut = folder;
+    byId(label).textContent = folder;
+  });
+}
+
+byId("watchToggleBtn").addEventListener("click", async () => {
+  if (watchTimer !== undefined) {
+    stopWatching();
+    return;
+  }
+  if (!watchIn || !watchOut) {
+    watchStatus("Choose both folders first.");
+    return;
+  }
+  // Saving inside the watched folder would process its own output forever.
+  if (normalDir(watchOut).startsWith(normalDir(watchIn))) {
+    watchStatus("The output folder can't be inside the watched folder.");
+    return;
+  }
+  try {
+    const existing = await invoke<string[]>("scan_folder_for_images", { folderPath: watchIn });
+    watchDone.clear();
+    watchPending.clear();
+    watchTries.clear();
+    existing.forEach((p) => watchDone.add(p));
+    watchTimer = window.setInterval(() => void watchTick(), 4000);
+    byId("watchToggleBtn").textContent = "Stop watching";
+    byId("watchOpenBtn").textContent = "Watching\u2026";
+    watchStatus("Waiting for new pictures.");
+  } catch (err) {
+    watchStatus(readableError(err));
+  }
+});
+
+// ----- Right-click menu, and opening the file Cutout was started with -----
+
+async function initContextMenu() {
+  const state = await invoke<boolean | null>("context_menu_state");
+  if (state === null) return;
+  byId("contextMenuSection").classList.remove("hidden");
+  const check = byId<HTMLInputElement>("contextMenuCheck");
+  check.checked = state;
+  check.addEventListener("change", async () => {
+    try {
+      await invoke("set_context_menu", { enabled: check.checked });
+    } catch (err) {
+      check.checked = !check.checked;
+      showToast(readableError(err), true);
+    }
+  });
+}
+void initContextMenu().catch((err) => console.warn("context menu:", err));
+
+async function openLaunchFile() {
+  const path = await invoke<string | null>("launch_file");
+  if (!path) return;
+  // Wait for the model list before starting.
+  for (let i = 0; i < 100 && !modelSelect.value; i++) await new Promise((r) => window.setTimeout(r, 100));
+  await loadImageFromPath(path);
+  if (currentImagePath) removeBgBtn.click();
+}
+void openLaunchFile().catch((err) => console.warn("launch file:", err));
+
+// ---------- Batch results in the editor, with a filmstrip ----------
+
+var batchView: BatchItem | null | undefined; // var: resetWorkspace can run before this line
+var filmstrip: HTMLElement | undefined;
+
+/** Keeps touch-ups made to the open batch picture, so Export All uses them. */
+async function saveBatchView() {
+  const item = batchView;
+  if (!item || !currentResultPath || currentResultPath === item.resultPath) return;
+  item.resultPath = currentResultPath;
+  item.sheetThumb = undefined;
+  try {
+    await invoke("keep_touchup", { path: currentResultPath });
+  } catch (err) {
+    console.warn("keep_touchup failed:", err);
+  }
+}
+
+function closeBatchView() {
+  batchView = null;
+  filmstrip?.remove();
+  filmstrip = undefined;
+  document.body.classList.remove("batch-viewing");
+}
+
+async function openBatchView(item: BatchItem) {
+  if (!item.resultPath || isBatchProcessing || isProcessing) return;
+  if (touchupActive) await finishTouchup();
+  await saveBatchView();
+  batchView = item;
+  batchWorkspace.classList.add("hidden");
+  currentImagePath = null;
+  await loadImageFromPath(item.sourcePath);
+  if ((currentImagePath as string | null) === null) {
+    await leaveBatchView();
+    return;
+  }
+  currentResultPath = item.resultPath;
+  await showResultFile(item.resultPath);
+  resultImg.classList.remove("hidden");
+  resultPlaceholder.classList.add("hidden");
+  setResultActionsEnabled(true);
+  renderFilmstrip();
+}
+
+function renderFilmstrip() {
+  if (!filmstrip) {
+    filmstrip = document.createElement("div");
+    filmstrip.className = "filmstrip";
+    workspace.querySelector(".workspace-footer")!.before(filmstrip);
+  }
+  filmstrip.innerHTML = "";
+  document.body.classList.add("batch-viewing");
+  for (const item of batchItems.filter((i) => i.status === "done" && !!i.resultPath)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = item === batchView ? "film-item active" : "film-item";
+    button.title = item.fileName;
+    const img = document.createElement("img");
+    img.alt = item.fileName;
+    if (item.thumbPath) img.src = convertFileSrc(item.thumbPath);
+    button.appendChild(img);
+    button.addEventListener("click", () => {
+      if (item !== batchView) void openBatchView(item);
+    });
+    filmstrip.appendChild(button);
+  }
+  filmstrip.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  window.dispatchEvent(new Event("resize"));
+}
+
+async function leaveBatchView() {
+  if (touchupActive) await finishTouchup();
+  await saveBatchView();
+  await returnToBatch();
+  setStatus("");
+}
+
+initStudio((path) => void loadImageFromPath(path));

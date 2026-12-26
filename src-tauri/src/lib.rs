@@ -1,5 +1,6 @@
 mod cpucheck;
 mod eraser;
+mod extras;
 mod image_ops;
 mod gpu_detect;
 mod inference;
@@ -1181,6 +1182,73 @@ async fn export_png(
     .map_err(|e| AppError::Io(format!("export task panicked: {e}")))?
 }
 
+#[tauri::command]
+async fn export_mask(
+    result_path: String,
+    destination: String,
+    effects: Option<image_ops::Effects>,
+) -> Result<(), AppError> {
+    let fx = effects.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        image_ops::export_mask(&result_path, std::path::Path::new(&destination), &fx)
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("export task panicked: {e}")))?
+}
+
+/// Exports one cutout at several canvas sizes into a folder, as
+/// `<stem>-<width>x<height>.<ext>`. Returns how many files were written.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn export_sizes(
+    original_path: Option<String>,
+    result_path: String,
+    folder: String,
+    stem: String,
+    sizes: Vec<[u32; 2]>,
+    format: Option<String>,
+    background: Option<String>,
+    background_image: Option<String>,
+    effects: Option<image_ops::Effects>,
+) -> Result<usize, AppError> {
+    let format = image_ops::ExportFormat::from_key(format.as_deref());
+    let color = background.as_deref().and_then(image_ops::parse_hex_color);
+    let fx = effects.unwrap_or_default();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let backdrop = load_backdrop_image(background_image.as_deref())?;
+        let blur_source = load_blur_source(original_path.as_deref(), &fx)?;
+        // Only the file name part of the stem is used, so it can't leave the folder.
+        let stem = std::path::Path::new(&stem)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cutout".to_string());
+        let mut written = 0;
+        for [w, h] in sizes {
+            if w == 0 || h == 0 || w > 10_000 || h > 10_000 {
+                continue;
+            }
+            let mut sized = fx.clone();
+            sized.canvas_width = Some(w);
+            sized.canvas_height = Some(h);
+            let render = image_ops::ExportRender {
+                format,
+                color,
+                image: backdrop.as_ref(),
+                fx: sized,
+                blur_source: blur_source.as_ref(),
+            };
+            let dest = std::path::Path::new(&folder)
+                .join(format!("{stem}-{w}x{h}.{}", format.extension()));
+            image_ops::export_cutout(&result_path, &dest, &render)?;
+            written += 1;
+        }
+        Ok(written)
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("export task panicked: {e}")))?
+}
+
 /// Decodes the original photo when a blurred copy of it is the background,
 /// or returns `None` when no blur is wanted (or there is no original).
 fn load_blur_source(
@@ -1673,6 +1741,12 @@ pub fn run() {
             cancel_processing,
             export_png,
             export_batch,
+            export_mask,
+            extras::keep_region,
+            extras::launch_file,
+            extras::context_menu_state,
+            extras::set_context_menu,
+            export_sizes,
             preview_cutout,
             save_pasted_image,
             apply_touchup,

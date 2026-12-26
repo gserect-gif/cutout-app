@@ -13,11 +13,56 @@ https://github.com/user-attachments/assets/6aed57b8-a1c2-4c5d-8acc-17a72fbd23e2
 
 https://github.com/user-attachments/assets/6539456f-e150-4a4b-8e6d-6c7438f2d857
 
-## New in 2.3.0
+## New in 2.4.0
 
 <!-- Screenshots: only the newest "New in" section has them. When a new version is
      released, take the screenshots out of the older sections so this page stays
      short. The image files stay in docs/. -->
+
+### A new look
+
+One large preview instead of two small ones, with **Hold to see original**
+(or the Space bar). The tools sit in a bar on the left, background squares sit
+under the picture, and editing and export options open in a side panel.
+Settings are split into tabs, and the start screen shows your recent pictures
+(the list stays on your computer and has a **Clear** button). On Windows the
+title bar now holds the file name and the model list. The default colors are
+new; your custom themes still work.
+
+### Keyboard shortcuts
+
+**P** pick subject, **O** erase object, **B** touch up, **C** before and
+after, **M** compare two models, **Space** see the original, **Ctrl+E**
+export and **Ctrl+C** copy.
+
+### New tools
+
+- **Pick subject:** click the one subject to keep. Subjects that touch each
+  other count as one.
+- **Compare two models:** run a second model on the same photo and keep the
+  better result.
+- **Hair and fur:** a slider that makes soft edges follow the detail in the
+  photo. The effect can be subtle.
+
+### New ways to export
+
+- **Export mask** saves the black and white mask.
+- **Several sizes at once:** tick the sizes and save them to one folder.
+- **Passport photo sizes** (35 x 45 mm and 2 x 2 in) with a white background.
+  There is no face detection, so set the head size with **Subject position**
+  and check your country's rules.
+
+### Less clicking
+
+- **Watch a folder:** new pictures in it are cut out and saved to another
+  folder while Cutout is open.
+- **Right-click menu (Windows):** turn on **Remove background with Cutout** in
+  Settings. Windows 11 lists it under "Show more options". Turn it off before
+  uninstalling.
+- **Batch filmstrip:** open a finished picture from the contact sheet and
+  switch between pictures along the bottom.
+
+## New in 2.3.0
 
 ### Object eraser
 
@@ -30,12 +75,6 @@ stays exactly as it was, at full resolution. The Full installer includes the
 model; with Lite, macOS and Linux you download it once in **Settings >
 Models**.
 
-![The Erase object button](docs/screenshot-erase-button.png)
-
-![The eraser's brush bar: size, Undo and Erase it](docs/screenshot-erase.png)
-
-![A lamp post removed from the photo with the object eraser](docs/screenshot-erase-result.png)
-
 ### Batch contact sheet
 
 After a batch finishes, switch from **List** to **Contact sheet** to see every
@@ -43,10 +82,6 @@ finished cutout at a glance. Flip the backdrop between checkerboard, light and
 dark to spot bad edges without opening each file. Click a cutout to flag it,
 then press **Touch up flagged** to open only those images, one after another,
 in the touch-up brush. Export All uses the touched-up results.
-
-![The batch contact sheet with the checkerboard, light and dark backdrops](docs/screenshot-contact-sheet.png)
-
-![A flagged image open in the touch-up brush](docs/screenshot-contact-sheet-touchup.png)
 
 ### File names and presets
 
@@ -341,7 +376,7 @@ The macOS and Linux builds are new and have had less testing than Windows.
 `.github/workflows/build.yml` builds Windows, macOS and Linux installers on
 GitHub's servers. Run it from the Actions tab (**Build installers > Run
 workflow**) and download the installers from the run page, or push a tag such
-as `v2.3.0` to get a draft Release with all three attached.
+as `v2.4.0` to get a draft Release with all three attached.
 
 ## License
 

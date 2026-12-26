@@ -1,19 +1,19 @@
 :root {
-  --bg-0: #0f1115;
-  --bg-1: #15181f;
-  --bg-2: #1b1f28;
-  --bg-3: #232833;
-  --border: #2a2f3a;
-  --border-hover: #3a4152;
-  --text-0: #eef0f4;
-  --text-1: #b7bcc7;
-  --text-2: #7d8496;
-  --accent: #6c8cff;
-  --accent-hover: #7f9cff;
-  --accent-dim: rgba(108, 140, 255, 0.14);
+  --bg-0: #111110;
+  --bg-1: #191918;
+  --bg-2: #21211f;
+  --bg-3: #2b2b29;
+  --border: #30302d;
+  --border-hover: #45453f;
+  --text-0: #ededea;
+  --text-1: #b8b8b1;
+  --text-2: #86867e;
+  --accent: #e09a4f;
+  --accent-hover: #ebab66;
+  --accent-dim: rgba(224, 154, 79, 0.15);
   /* Text color on top of the accent color (buttons). A custom theme sets it
      from the accent's brightness. */
-  --on-accent: #0b0e14;
+  --on-accent: #17110a;
   /* Color of big surfaces (title bar, panes, lists). Same as --bg-1, but a
      custom theme with a background picture makes it see-through. */
   --panel: var(--bg-1);
@@ -30,34 +30,36 @@
    mode leaves data-theme unset and relies on the prefers-color-scheme
    media query further down instead. */
 :root[data-theme="light"] {
-  --bg-0: #f5f6f8;
+  --bg-0: #f3f3f1;
   --bg-1: #ffffff;
-  --bg-2: #eef0f3;
-  --bg-3: #e4e7ec;
-  --border: #dde1e7;
-  --border-hover: #c9cfd8;
-  --text-0: #1a1d24;
-  --text-1: #4a5160;
-  --text-2: #7d8496;
-  --accent: #4f6fe0;
-  --accent-hover: #3f5cd0;
-  --accent-dim: rgba(79, 111, 224, 0.1);
+  --bg-2: #ececea;
+  --bg-3: #e2e2df;
+  --border: #dcdcd8;
+  --border-hover: #c6c6c0;
+  --text-0: #1c1c1a;
+  --text-1: #4d4d48;
+  --text-2: #7a7a73;
+  --accent: #a95d18;
+  --accent-hover: #8f4d10;
+  --accent-dim: rgba(169, 93, 24, 0.11);
+    --on-accent: #ffffff;
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
-    --bg-0: #f5f6f8;
+    --bg-0: #f3f3f1;
     --bg-1: #ffffff;
-    --bg-2: #eef0f3;
-    --bg-3: #e4e7ec;
-    --border: #dde1e7;
-    --border-hover: #c9cfd8;
-    --text-0: #1a1d24;
-    --text-1: #4a5160;
-    --text-2: #7d8496;
-    --accent: #4f6fe0;
-    --accent-hover: #3f5cd0;
-    --accent-dim: rgba(79, 111, 224, 0.1);
+    --bg-2: #ececea;
+    --bg-3: #e2e2df;
+    --border: #dcdcd8;
+    --border-hover: #c6c6c0;
+    --text-0: #1c1c1a;
+    --text-1: #4d4d48;
+    --text-2: #7a7a73;
+    --accent: #a95d18;
+    --accent-hover: #8f4d10;
+    --accent-dim: rgba(169, 93, 24, 0.11);
+    --on-accent: #ffffff;
   }
 }
 
@@ -1329,3 +1331,150 @@ body {
 .pane-frame.subject-draggable img#resultImg {
   cursor: move;
 }
+
+/* Inline SVG icons */
+.icon { display: block; flex: none; }
+
+.size-checks { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 12px; margin-bottom: 8px; }
+
+/* ---------- 2.4.0 interface ---------- */
+.btn { border-radius: 6px; font-weight: 500; }
+.icon { pointer-events: none; }
+
+.tool-btn { width: 34px; height: 34px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.tool-btn:disabled { opacity: 0.4; cursor: default; }
+.footer-actions { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.footer-actions .btn-primary { margin-left: 4px; }
+
+body.panel-open .app { padding-right: 320px; }
+.export-popover {
+  position: fixed; top: 40px; right: 0; bottom: 0; left: auto; width: 300px;
+  max-width: 100%; max-height: none; overflow-y: auto; margin: 0; padding: 0 16px 24px;
+  border: 0; border-left: 1px solid var(--border); border-radius: 0; box-shadow: none;
+  background: var(--panel); transform: none; z-index: 20;
+}
+.panel-head {
+  position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 0; background: var(--panel); border-bottom: 1px solid var(--border);
+  font-size: 13px; font-weight: 600; color: var(--text-0);
+}
+.export-popover .export-section { border-bottom: 1px solid var(--border); padding: 10px 0; margin: 0; }
+.export-popover .export-section > .settings-section-title { cursor: pointer; display: flex; justify-content: space-between; }
+.export-popover .export-section > .settings-section-title::after { content: "\2212"; color: var(--text-2); }
+.export-popover .export-section.collapsed > .settings-section-title::after { content: "+"; }
+.export-popover .export-section.collapsed > :not(.settings-section-title) { display: none !important; }
+
+.settings-tabs { display: flex; gap: 16px; border-bottom: 1px solid var(--border); }
+.settings-tabs button {
+  appearance: none; background: none; border: 0; border-bottom: 2px solid transparent; padding: 6px 0;
+  font: inherit; font-size: 13px; color: var(--text-2); cursor: pointer;
+}
+.settings-tabs button.active { color: var(--text-0); border-bottom-color: var(--accent); }
+.tab-off { display: none !important; }
+
+.check-row { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text-1); }
+.result-placeholder { pointer-events: none; }
+img.picking { cursor: crosshair; }
+
+.modal { position: fixed; inset: 40px 0 0 0; z-index: 30; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); }
+.modal-box {
+  display: flex; flex-direction: column; gap: 10px; width: min(380px, 92vw); max-height: 90%; overflow: auto;
+  padding: 16px; background: var(--bg-1); border: 1px solid var(--border); border-radius: 8px;
+}
+.modal-wide { width: min(900px, 94vw); }
+.modal-head { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 600; color: var(--text-0); }
+.modal-head span { margin-right: auto; }
+.compare-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.compare-pair figure { margin: 0; display: flex; flex-direction: column; gap: 6px; align-items: center; font-size: 12px; color: var(--text-2); }
+.compare-pair img { width: 100%; height: 50vh; object-fit: contain; border: 1px solid var(--border); }
+
+.settings-panel { width: 320px; }
+.settings-panel .image-picker { flex-wrap: wrap; }
+
+/* ---------- Motion: short and quiet ---------- */
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes slide-in-right { from { opacity: 0; transform: translateX(24px); } }
+@keyframes rise-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes drop-in { from { opacity: 0; transform: translateY(-4px); } }
+
+.btn, .titlebar-btn, .zoom-btn, .theme-option, .settings-tabs button, .color-swatch {
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.1s ease;
+}
+.tool-btn:not(:disabled):hover { transform: translateY(-1px); }
+.btn:not(:disabled):active, .zoom-btn:active { transform: scale(0.97); }
+
+.export-popover { animation: slide-in-right 0.2s ease-out; }
+.export-popover .export-section > :not(.settings-section-title) { animation: drop-in 0.16s ease-out; }
+.settings-panel, .modal-box { animation: rise-in 0.18s ease-out; }
+.modal { animation: fade-in 0.15s ease-out; }
+.settings-panel > :not(.settings-header):not(.settings-tabs) { animation: fade-in 0.18s ease-out; }
+.dropzone, .workspace, .batch-workspace { animation: fade-in 0.2s ease-out; }
+.touchup-bar { animation: rise-in 0.16s ease-out; }
+/* Opacity only here: zoom and pan use transform on the previews. */
+#resultImg:not(.hidden) { animation: fade-in 0.35s ease-out; }
+.toast:not(.hidden) { animation: fade-in 0.18s ease-out; }
+
+/* Respect the Windows "show animations" setting. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+  .spinner { animation-duration: 0.9s !important; }
+}
+
+/* ---------- Editor shell ---------- */
+body { font-size: 13px; }
+.stage { flex: 1; display: flex; gap: 10px; min-height: 0; }
+.tool-rail { display: flex; flex-direction: column; gap: 4px; }
+.tool-rail .tool-btn { position: relative; width: 38px; height: 38px; padding: 0; display: grid; place-items: center; }
+.tool-key { position: absolute; right: 3px; bottom: 1px; font-size: 9px; font-weight: 600; font-family: inherit; color: var(--text-2); }
+
+/* Both previews share one spot, so their size never changes when they swap. */
+.canvas-row { display: grid; position: relative; min-width: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.canvas-pane { grid-area: 1 / 1; min-width: 0; }
+.pane-original, .canvas-row.view-original .pane-result { visibility: hidden; }
+.canvas-row.view-original .pane-original { visibility: visible; }
+.pane-label { display: none; }
+.pane-frame { border-radius: 8px; }
+.canvas-divider { position: absolute; width: max-content; justify-content: flex-end; right: 10px; bottom: 10px; z-index: 8; display: flex; flex-direction: row; gap: 4px; }
+.hold-original { position: absolute; left: 10px; top: 10px; z-index: 8; background: var(--bg-1); touch-action: none; user-select: none; }
+
+.bg-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-left: 48px; }
+.bg-thumb { width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--border-hover); cursor: pointer; padding: 0; }
+.bg-thumb.active { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.dropzone { flex-direction: column; gap: 18px; }
+.recent { width: min(720px, 90%); }
+.recent-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; color: var(--text-2); }
+.recent-list { display: flex; gap: 8px; overflow-x: auto; }
+.recent-item { flex: 0 0 82px; display: flex; flex-direction: column; gap: 4px; padding: 4px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; color: var(--text-1); cursor: pointer; }
+.recent-item:hover { border-color: var(--accent); }
+.recent-item img { width: 72px; height: 56px; object-fit: cover; border-radius: 4px; }
+.recent-item span { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.titlebar { gap: 14px; }
+.title-tools { flex: 1; min-width: 0; margin: 0; gap: 10px; }
+.title-tools .file-meta { overflow: hidden; white-space: nowrap; }
+.title-tools .btn, .title-tools .model-select { padding-top: 5px; padding-bottom: 5px; }
+.titlebar .titlebar-btn { margin-left: auto; }
+.titlebar.own-frame { padding-right: 0; user-select: none; }
+.window-buttons { display: flex; align-self: stretch; }
+.window-btn { width: 44px; border: 0; background: transparent; color: var(--text-1); display: grid; place-items: center; cursor: pointer; }
+.window-btn:hover { background: var(--bg-3); }
+.window-btn.close:hover { background: #c42b1c; color: #fff; }
+
+.filmstrip { display: flex; gap: 6px; overflow-x: auto; padding: 2px; flex: none; }
+.film-item { flex: 0 0 62px; height: 48px; padding: 0; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); cursor: pointer; overflow: hidden; }
+.film-item img { width: 100%; height: 100%; object-fit: cover; }
+.film-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.batch-viewing #eraseBtn { display: none; }
+.sheet-cell { position: relative; }
+.sheet-open { position: absolute; left: 6px; top: 6px; opacity: 0; }
+.sheet-cell:hover .sheet-open, .sheet-open:focus-visible { opacity: 1; }
+
+/* Brush modes need the room, and the brush paints on one picture only. */
+.workspace:has(.touchup-bar:not(.hidden)) :is(.bg-strip, .hold-original) { display: none; }
+.workspace-footer .status-text { flex: 1; min-width: 0; }
+.workspace-footer .footer-actions { flex: none; flex-wrap: nowrap; }
+
+/* Scrollbars follow the theme instead of the bright system default. */
+* { scrollbar-color: var(--border-hover) transparent; }
+.compare-pair img:not([src]), .compare-pair img[src=""] { visibility: hidden; }
